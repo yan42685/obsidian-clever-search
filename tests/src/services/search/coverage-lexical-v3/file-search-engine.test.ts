@@ -1290,6 +1290,64 @@ describe("coverage lexical v3 file search engine", () => {
 	});
 
 
+	test("maintenance queues delete rename and repeated edits while the previous content remains searchable", async () => {
+		const engine = new CoverageLexicalV3FileSearchEngine();
+		const exactSearch = (view, query) => view.search(query, [], { allowPrefixMatch: false, allowFuzzyMatch: false });
+		const originals = ["modified", "deleted", "renamed", "repeated"].map((name, index) =>
+			createDocument({ docRef: index + 1, path: name + ".md", basename: "old" + name, content: "old" + name, generation: 1 }));
+		await engine.reIndexAll(originals);
+		const persistentStores = {
+			productionStores: createMemoryCoverageLexicalV3ProductionStores(),
+			overlayJournalStore: new MemoryActiveOverlayJournalStore(),
+		};
+		engine.getPersistentStores = () => persistentStores;
+		engine.publishOverlayEvidenceForArtifacts = jest.fn(async () => undefined);
+		let release, entered;
+		const held = new Promise(resolve => { release = resolve; });
+		const started = new Promise(resolve => { entered = resolve; });
+		engine.runPostSnapshotMaintenanceInternal = jest.fn(async () => { entered(); await held; });
+		const maintenance = engine.runSerializedOverlayTask(() => engine.runPostSnapshotMaintenance(persistentStores));
+		await started;
+		const oldToken = engine.getSearchCacheToken();
+		const writes = [
+			engine.applyOverlayRecoveryChanges({ deletePaths: [], upsertDocuments: [{ ...originals[0], basename: "newmodified", content: "newmodified", generation: 2 }] }),
+			engine.applyOverlayRecoveryChanges({ deletePaths: [originals[1].path], upsertDocuments: [] }),
+			engine.applyOverlayRecoveryChanges({ deletePaths: [originals[2].path], upsertDocuments: [{ ...originals[2], path: "destination.md", basename: "newrenamed", content: "newrenamed", generation: 2 }] }),
+			...Array.from({ length: 3 }, (_, i) => engine.applyOverlayRecoveryChanges({ deletePaths: [], upsertDocuments: [{ ...originals[3], basename: "newrepeated" + i, content: "newrepeated" + i, generation: i + 2 }] })),
+		];
+		let settled = 0;
+		for (const write of writes) void write.then(() => { settled += 1; });
+		try {
+			for (const document of originals) {
+				const readView = await engine.getSearchReadView();
+				expect(exactSearch(readView, document.content).rankedCandidates.map(candidate => candidate.path)).toEqual([document.path]);
+			}
+			expect(settled).toBe(0);
+			expect(engine.getSearchCacheToken()).toBe(oldToken);
+			const active = engine.getActiveBaseShardDescriptor();
+			expect(await persistentStores.overlayJournalStore.loadActiveOverlayEntries({ activeShardId: active.shardId, activeShardGeneration: active.generation })).toHaveLength(0);
+		} finally {
+			release();
+			await maintenance;
+			await Promise.all(writes);
+		}
+		const view = await engine.getSearchReadView();
+		const versions = engine.collectCurrentDocumentVersionsByPath();
+		expect(versions.size).toBe(3);
+		expect(versions.has("deleted.md")).toBe(false);
+		expect(versions.has("renamed.md")).toBe(false);
+		expect(versions.get("destination.md").docGeneration).toBe(2);
+		expect(versions.get("repeated.md").docGeneration).toBe(4);
+		for (const document of originals) expect(exactSearch(view, document.content).rankedCandidates).toHaveLength(0);
+		expect(exactSearch(view, "newmodified").rankedCandidates.map(candidate => candidate.path)).toEqual(["modified.md"]);
+		expect(exactSearch(view, "newrenamed").rankedCandidates.map(candidate => candidate.path)).toEqual(["destination.md"]);
+		expect(exactSearch(view, "newrepeated2").rankedCandidates.map(candidate => candidate.path)).toEqual(["repeated.md"]);
+		expect(exactSearch(view, "newrepeated0").rankedCandidates).toHaveLength(0);
+		expect(exactSearch(view, "newrepeated1").rankedCandidates).toHaveLength(0);
+		expect(engine.maintenanceReadEngine).toBeNull();
+		expect(engine.overlayReadEngine).toBeNull();
+	});
+
 	test("overlay writes serve the old ranked view and publish the new cache token only after commit", async () => {
 		const engine = new CoverageLexicalV3FileSearchEngine();
 		const original = createDocument({ docRef: 1, path: "stable.md", basename: "oldtarget", content: "oldtarget", generation: 1 });
