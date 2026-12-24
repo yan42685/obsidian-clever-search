@@ -1,3 +1,4 @@
+import { withMeasuredContentSize, estimateDocumentSourceBytes } from "./append-planner";
 import type { IndexedDocument } from "src/globals/search-types";
 import { buildIndexedSnapshotRequestKey } from "src/services/search/shared/file-snapshot-store";
 import {
@@ -15,7 +16,7 @@ import {
 	type ActiveShardColdEvidencePublisher,
 } from "./active-shard-publisher";
 import type { CoverageLexicalV3ResidentShardArtifactStore } from "./artifact-loader";
-import { buildResidentHotBaseArtifacts } from "./build";
+import { buildResidentHotBaseArtifactsCooperatively } from "./build";
 import {
 	chooseNextCompactPlan,
 	commitCompactTempArtifact,
@@ -28,7 +29,7 @@ import type { ResidentShard } from "./layout/types";
 import type { V3DocumentTokenizer } from "./query";
 import { getDocPath } from "./recall";
 import { buildShardInvalidationKey } from "./invalidation";
-import { isReadableShardState, type ResidentShardDescriptor } from "./shards";
+import { COMPACT_MAX_INPUT_SOURCE_BYTES, isReadableShardState, type ResidentShardDescriptor } from "./shards";
 import {
 	reconcileShardInvalidationStaleStats,
 	type CoverageLexicalV3ProductionStores,
@@ -207,6 +208,12 @@ async function maybeRunOneCompactJob(params: {
 		});
 		return true;
 	}
+	// Legacy descriptors may underestimate UTF8. Check materialized live source
+	// before tokenization rather than starting an unbounded automatic build.
+	if (documents.reduce((sum, doc) => sum + estimateDocumentSourceBytes(doc), 0) > COMPACT_MAX_INPUT_SOURCE_BYTES) {
+		return false;
+	}
+
 	const compactIds = await allocateCompactJobIds({
 		registry,
 		compactJobStore: params.compactJobStore,
@@ -218,7 +225,7 @@ async function maybeRunOneCompactJob(params: {
 		shardId: outputShardId,
 		generation: 1,
 		state: "sealed",
-		sourceBytes: plan.estimatedOutputSourceBytes,
+		sourceBytes: documents.reduce((sum, document) => sum + estimateDocumentSourceBytes(document), 0),
 		docCount: documents.length,
 		createdOrder: Math.min(...inputShards.map((shard) => shard.createdOrder)),
 		artifactOwner: outputShardId,
@@ -233,7 +240,7 @@ async function maybeRunOneCompactJob(params: {
 		updatedAt: params.now,
 	};
 	await params.compactJobStore.saveJob(job);
-	const artifacts = buildResidentHotBaseArtifacts(documents, params.tokenizeDocumentText);
+	const artifacts = await buildResidentHotBaseArtifactsCooperatively(documents, params.tokenizeDocumentText);
 	const coldRows = buildShardColdEvidenceRows(artifacts, outputDescriptor);
 	await params.compactTempArtifactStore.saveTempArtifact({
 		jobId: job.jobId,
@@ -388,18 +395,18 @@ async function loadLiveDocumentsForShards(params: {
 				continue;
 			}
 			const metadata = metadataByPath.get(requestKey);
-			documents.push({
+			documents.push(withMeasuredContentSize({
 				docRef: ref.docRef,
 				path: ref.path,
 				generation: ref.generation,
-				size: text.text.length,
+
 				basename: basenameOfPath(ref.path),
 				folder: folderOfPath(ref.path),
 				content: text.text,
 				aliases: metadata?.aliasesText ?? "",
 				tags: metadata?.tagsText ?? "",
 				headings: metadata?.headingsText ?? "",
-			});
+			}));
 		}
 	}
 	if (missingRefs.length > 0) {

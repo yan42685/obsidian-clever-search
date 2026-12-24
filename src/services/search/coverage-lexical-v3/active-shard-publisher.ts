@@ -4,7 +4,7 @@ import {
 	buildLexicalDocEvidenceRowId,
 } from "../shared/file-snapshot-store";
 import {
-	buildResidentHotBaseArtifacts,
+	buildResidentHotBaseArtifactsCooperatively,
 	type ResidentHotBaseArtifacts,
 } from "./build";
 import type { V3DocumentTokenizer } from "./query";
@@ -92,7 +92,7 @@ export async function publishActiveShardAppend(params: {
 				),
 				docCount: targetDocuments.length,
 		  };
-	const targetArtifacts = buildResidentShardArtifacts(
+	const targetArtifacts = await buildResidentShardArtifacts(
 		nextActiveShard,
 		targetDocuments,
 		params.tokenizeDocumentText,
@@ -155,7 +155,7 @@ async function publishOversizedAppendBatch(
 	for (let index = 0; index < descriptors.length; index += 1) {
 		const descriptor = descriptors[index];
 		const documents = chunks[index] ?? [];
-		const targetArtifacts = buildResidentShardArtifacts(
+		const targetArtifacts = await buildResidentShardArtifacts(
 			descriptor,
 			documents,
 			params.tokenizeDocumentText,
@@ -199,7 +199,7 @@ async function appendInvalidations(
 	}
 }
 
-function splitDocumentsBySourceBytes(
+export function splitDocumentsBySourceBytes(
 	documents: readonly IndexedDocument[],
 	maxSourceBytes: number,
 ): readonly IndexedDocument[][] {
@@ -329,12 +329,12 @@ export function buildShardColdEvidenceRows(
 	};
 }
 
-function buildResidentShardArtifacts(
+async function buildResidentShardArtifacts(
 	descriptor: ResidentShardDescriptor,
 	documents: readonly IndexedDocument[],
 	tokenizeDocumentText?: V3DocumentTokenizer,
-): Readonly<{ shard: ResidentShard; artifacts: ResidentHotBaseArtifacts }> {
-	const artifacts = buildResidentHotBaseArtifacts(documents, tokenizeDocumentText);
+): Promise<Readonly<{ shard: ResidentShard; artifacts: ResidentHotBaseArtifacts }>> {
+	const artifacts = await buildResidentHotBaseArtifactsCooperatively(documents, tokenizeDocumentText);
 	return {
 		shard: {
 			shardId: descriptor.shardId,

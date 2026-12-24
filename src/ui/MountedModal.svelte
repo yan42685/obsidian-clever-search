@@ -47,6 +47,7 @@
 	export let hybridMode: HybridSearchMode = "default";
 	export let queryText: string;
 
+	let lexicalCacheToken: unknown;
 	const cachedResult = new Map<string, SearchResult>(); // remove the unnecessary latency when backspacing
 	let searchResult: SearchResult = new SearchResult("", []);
 	let currItemIndex = NULL_NUMBER;
@@ -232,12 +233,17 @@
 	async function handleInputAsync() {
 		const requestId = ++latestSearchRequestId;
 		const currentQueryText = queryText;
+		const usesLexicalCache = searchType === SearchType.IN_VAULT && !isHybrid;
+		const queryCacheToken = usesLexicalCache ? searchService.getLexicalSearchCacheToken() : undefined;
+		if (usesLexicalCache && queryCacheToken !== lexicalCacheToken) {
+			cachedResult.clear(); lexicalCacheToken = queryCacheToken;
+		}
 		const shouldLogDebug =
 			searchType === SearchType.IN_VAULT &&
 			shouldLogCoverageLexicalV3Debug(currentQueryText);
 		const startedAtMs = shouldLogDebug ? nowDebugMs() : 0;
 
-		if (cachedResult.has(currentQueryText)) {
+		if ((!usesLexicalCache || queryCacheToken !== undefined) && cachedResult.has(currentQueryText)) {
 			latestSearchTrigger = "cache_hit";
 			if (
 				requestId !== latestSearchRequestId ||
@@ -305,7 +311,9 @@
 
 		searchResult = nextResult;
 		hybridFreshnessNoticeController.syncFromResult(nextResult);
-		cachedResult.set(currentQueryText, searchResult);
+		if (!usesLexicalCache || (queryCacheToken !== undefined && queryCacheToken === searchService.getLexicalSearchCacheToken())) {
+			cachedResult.set(currentQueryText, searchResult);
+		}
 		await updateItemAsync(0);
 		if (shouldLogDebug) {
 			logCoverageLexicalV3Debug("mounted-modal.handleInputAsync", {

@@ -130,7 +130,7 @@ describe("coverage lexical v3 segmented builder", () => {
 		);
 		expect(tinyBatch.batchMaxRawTextBytes).toBeGreaterThan(0);
 		expect(tinyBatch.batchMaxRawTextBytes).toBeLessThanOrEqual(
-			Math.max(...documents.map((document) => document.size ?? 0)),
+			Math.max(...documents.map(sourceBytes)),
 		);
 	});
 
@@ -176,7 +176,11 @@ describe("coverage lexical v3 segmented builder", () => {
 		expect(pass2Progress.at(-1)).toMatchObject({
 			processedFiles: documents.length,
 			totalFiles: documents.length,
-			processedBytes: 25_600,
+			processedBytes: documents.reduce((sum, document) => sum + sourceBytes(document), 0),
 		});
 	});
 });
+
+function sourceBytes(d: IndexedDocument): number {
+ return Buffer.byteLength([d.path,d.basename,d.folder,d.aliases??"",d.tags??"",d.headings??"",d.content??""].join(""), "utf8");
+}

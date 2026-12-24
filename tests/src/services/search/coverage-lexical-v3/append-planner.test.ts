@@ -68,13 +68,13 @@ describe("coverage lexical v3 active shard append planner", () => {
 		expect(plan.nextActiveShard.sourceBytes).toBe(100 + estimateDocumentSourceBytes(document));
 	});
 
-	test("uses persisted size before scanning content bytes", () => {
+	test("uses materialized UTF8 over legacy persisted code units", () => {
 		const document = {
-			...doc("sized.md", "x".repeat(10_000), 10, 1),
+			...doc("sized.md", "中文😀".repeat(1000), 10, 1),
 			size: 123,
 		};
 
-		expect(estimateDocumentSourceBytes(document)).toBeLessThan(10_000);
+		expect(estimateDocumentSourceBytes(document)).toBe(10000 + new TextEncoder().encode(document.path + document.basename + document.folder).length);
 		expect(estimateDocumentSourceBytes(document)).toBeGreaterThan(123);
 	});
 

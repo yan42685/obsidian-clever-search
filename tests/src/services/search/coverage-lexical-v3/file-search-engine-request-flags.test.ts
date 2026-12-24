@@ -115,9 +115,11 @@ describe("coverage lexical v3 file search engine request flags", () => {
 				prepareSearch: typeof prepareSearch;
 				rankPreparedSearch: typeof rankPreparedSearch;
 				getResidentBase: () => ResidentBase | null;
+				snapshotForSearch(): unknown;
 			};
 			hydrateRankingEvidenceForCandidates: typeof hydrateRankingEvidenceForCandidates;
 		}).engine = {
+			snapshotForSearch() { return this; },
 			prepareSearch,
 			rankPreparedSearch,
 			getResidentBase: () => null,

@@ -1,3 +1,4 @@
+import { estimateDocumentSourceBytes } from "../append-planner";
 ﻿import type { IndexedDocument } from "src/globals/search-types";
 import type {
 	LexicalHanBodyEvidenceRow,
@@ -293,16 +294,39 @@ export function residentIndexViewFromBase(base: ResidentBase): ResidentIndexView
 	};
 }
 
-export function buildResidentHotBaseArtifacts(
+export function buildResidentHotBaseArtifacts(documents: readonly IndexedDocument[], tokenizeDocumentText?: V3DocumentTokenizer): ResidentHotBaseArtifacts {
+	const steps = buildResidentHotBaseArtifactsSteps(documents, tokenizeDocumentText);
+	let next = steps.next();
+	while (!next.done) next = steps.next();
+	return next.value;
+}
+
+/** Same single-pass compute as the synchronous builder; scheduling does not alter artifacts. */
+export async function buildResidentHotBaseArtifactsCooperatively(documents: readonly IndexedDocument[], tokenizeDocumentText?: V3DocumentTokenizer, isCancelled: () => boolean = () => false): Promise<ResidentHotBaseArtifacts> {
+	const steps = buildResidentHotBaseArtifactsSteps(documents, tokenizeDocumentText);
+	let lastYield = nowMs();
+	for (;;) {
+		if (isCancelled()) throw new Error("Lexical build cancelled");
+		const next = steps.next();
+		if (next.done) return next.value;
+		if (nowMs() - lastYield >= 8) {
+			await new Promise<void>(resolve => setTimeout(resolve, 0));
+			lastYield = nowMs();
+		}
+	}
+}
+
+function* buildResidentHotBaseArtifactsSteps(
 	documents: readonly IndexedDocument[],
 	tokenizeDocumentText?: V3DocumentTokenizer,
-): ResidentHotBaseArtifacts {
+): Generator<void, ResidentHotBaseArtifacts, void> {
 	const stringArenaBuilder = new StringArenaBuilder();
-	const preparedDocuments = [...documents]
-		.sort((left, right) => left.path.localeCompare(right.path))
-		.map((document, docId) =>
-			prepareDocument(document, docId, tokenizeDocumentText),
-		);
+	const sorted = [...documents].sort((a, b) => a.path.localeCompare(b.path));
+	const preparedDocuments: PreparedDocument[] = [];
+	for (let docId = 0; docId < sorted.length; docId++) {
+		preparedDocuments.push(prepareDocument(sorted[docId], docId, tokenizeDocumentText));
+		yield;
+	}
 	const familySourceMaskByText = collectFamilySourceMasks(preparedDocuments);
 	const familyTexts = [...familySourceMaskByText.keys()].sort((left, right) =>
 		left.localeCompare(right),
@@ -318,6 +342,7 @@ export function buildResidentHotBaseArtifacts(
 			};
 		}),
 	);
+	yield;
 	const fuzzyRescue = buildResidentFuzzyRescueIndex({
 		familyTexts,
 		familyFlagsByFamilyId: familyLexicon.familyFlagsByFamilyId,
@@ -357,6 +382,7 @@ export function buildResidentHotBaseArtifacts(
 	const bodyBlockStartByDocId: number[] = [];
 	const bodyBlockCountByDocId: number[] = [];
 	for (const document of preparedDocuments) {
+		yield;
 		bodyBlockStartByDocId.push(blockInputs.length);
 		for (const block of document.bodyBlocks) {
 			const summaryFamilyIds = mapFamilyTextsToIds(
@@ -427,6 +453,7 @@ export function buildResidentHotBaseArtifacts(
 		}
 		bodyBlockCountByDocId.push(blockInputs.length - bodyBlockStartByDocId.at(-1)!);
 	}
+	yield;
 	const bodyFamilyPosting = buildBodyFamilyPostingField({
 		shardLocalFamilySlotsByBlock: blockInputs.map((block) => block.summaryFamilyIds),
 	});
@@ -456,6 +483,7 @@ export function buildResidentHotBaseArtifacts(
 			bodyBlockCount: bodyBlockCountByDocId[docId] ?? 0,
 		})),
 	);
+	yield;
 	const hanRoute = buildHanRouteArena({
 		bigramIds: dedupeSortedNumbers([
 			...preparedDocuments.flatMap((document) => document.identityHanBigramIds),
@@ -477,6 +505,7 @@ export function buildResidentHotBaseArtifacts(
 		bodyWitnessOccurrenceTextIdsByBlock: blockInputs.map(() => []),
 		bodyWitnessOccurrenceStartOffsetsByBlock: blockInputs.map(() => []),
 	});
+	yield;
 	const hanDocEvidenceRows = preparedDocuments
 		.filter((document) => document.docRef > 0)
 		.map<LexicalHanDocEvidenceRow>((document) => ({
@@ -551,10 +580,15 @@ export async function buildResidentHotBaseArtifactsStreaming(
 	coldEvidenceSink: ResidentColdEvidenceSink,
 	options: Readonly<{
 		coldEvidenceChunkSize?: number;
+		shardId?: string;
+		shardGeneration?: number;
+		isCancelled?: () => boolean;
 		batchRawTextByteCap?: number;
 		onProgress?: (progress: CoverageLexicalV3RebuildProgress) => void;
 	}> = {},
 ): Promise<ResidentHotBaseStreamingArtifacts> {
+	const shardId = options.shardId ?? DEFAULT_RESIDENT_SHARD_ID;
+	const shardGeneration = options.shardGeneration ?? DEFAULT_RESIDENT_SHARD_GENERATION;
 	const chunkSize = Math.max(
 		1,
 		Math.floor(options.coldEvidenceChunkSize ?? DEFAULT_COLD_EVIDENCE_CHUNK_SIZE),
@@ -576,6 +610,7 @@ export async function buildResidentHotBaseArtifactsStreaming(
 	);
 	let lastYieldAtMs = nowMs();
 	const yieldToHostIfNeeded = async (): Promise<void> => {
+		if (options.isCancelled?.()) throw new Error("Lexical rebuild cancelled");
 		if (nowMs() - lastYieldAtMs < REBUILD_COOPERATIVE_YIELD_BUDGET_MS) {
 			return;
 		}
@@ -818,14 +853,14 @@ export async function buildResidentHotBaseArtifactsStreaming(
 				);
 				bodyEvidenceChunk.push({
 					id: buildLexicalBlockEvidenceRowId({
-						shardId: DEFAULT_RESIDENT_SHARD_ID,
-						shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+						shardId,
+						shardGeneration,
 						docRef: document.docRef,
 						generation: document.generation,
 						blockOrdinal: block.ordinal,
 					}),
-					shardId: DEFAULT_RESIDENT_SHARD_ID,
-					shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+					shardId,
+					shardGeneration,
 					docRef: document.docRef,
 					generation: document.generation,
 					blockOrdinal: block.ordinal,
@@ -844,14 +879,14 @@ export async function buildResidentHotBaseArtifactsStreaming(
 				});
 				hanBodyEvidenceChunk.push({
 					id: buildLexicalBlockEvidenceRowId({
-						shardId: DEFAULT_RESIDENT_SHARD_ID,
-						shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+						shardId,
+						shardGeneration,
 						docRef: document.docRef,
 						generation: document.generation,
 						blockOrdinal: block.ordinal,
 					}),
-					shardId: DEFAULT_RESIDENT_SHARD_ID,
-					shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+					shardId,
+					shardGeneration,
 					docRef: document.docRef,
 					generation: document.generation,
 					blockOrdinal: block.ordinal,
@@ -873,13 +908,13 @@ export async function buildResidentHotBaseArtifactsStreaming(
 		if (document.docRef > 0) {
 			hanDocEvidenceChunk.push({
 				id: buildLexicalDocEvidenceRowId({
-					shardId: DEFAULT_RESIDENT_SHARD_ID,
-					shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+					shardId,
+					shardGeneration,
 					docRef: document.docRef,
 					generation: document.generation,
 				}),
-				shardId: DEFAULT_RESIDENT_SHARD_ID,
-				shardGeneration: DEFAULT_RESIDENT_SHARD_GENERATION,
+				shardId,
+				shardGeneration,
 				docRef: document.docRef,
 				generation: document.generation,
 				identityWitnessMatchKeys: toInt32Array(
@@ -1833,17 +1868,7 @@ function pushPostingMapValues(
 }
 
 function estimateIndexedDocumentRawTextBytes(document: IndexedDocument): number {
-	if (typeof document.size === "number" && document.size > 0) {
-		return document.size;
-	}
-	return (
-		estimateUtf8Bytes(document.basename ?? "") +
-		estimateUtf8Bytes(document.folder ?? "") +
-		estimateUtf8Bytes(document.aliases ?? "") +
-		estimateUtf8Bytes(document.tags ?? "") +
-		estimateUtf8Bytes(document.headings ?? "") +
-		estimateUtf8Bytes(document.content ?? "")
-	);
+	return estimateDocumentSourceBytes(document);
 }
 
 function estimateUtf8Bytes(text: string): number {

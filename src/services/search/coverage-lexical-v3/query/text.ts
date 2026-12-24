@@ -93,6 +93,8 @@ type TokenCheckpointLookup = Readonly<{
 	textLength: number;
 	checkpointStride: number;
 	checkpoints: Uint32Array;
+	// Per-document scratch only; large documents retain the compact lookup.
+	prefixUnits?: Uint32Array;
 	totalUnits: number;
 }>;
 
@@ -842,9 +844,11 @@ function buildTokenCheckpoints(text: string): TokenCheckpointLookup {
 		Math.floor(text.length / BODY_BLOCK_TOKEN_CHECKPOINT_STRIDE) + 1;
 	const checkpoints = new Uint32Array(checkpointCount + 1);
 	let totalUnits = 0;
+	const prefixUnits = text.length <= 65_536 ? new Uint32Array(text.length + 1) : undefined;
 
 	for (let index = 0; index < text.length; index += 1) {
 		totalUnits += charTokenUnits(text.charCodeAt(index));
+		if (prefixUnits != null) prefixUnits[index + 1] = totalUnits;
 		if ((index + 1) % BODY_BLOCK_TOKEN_CHECKPOINT_STRIDE === 0) {
 			checkpoints[(index + 1) / BODY_BLOCK_TOKEN_CHECKPOINT_STRIDE] = totalUnits;
 		}
@@ -855,6 +859,7 @@ function buildTokenCheckpoints(text: string): TokenCheckpointLookup {
 		textLength: text.length,
 		checkpointStride: BODY_BLOCK_TOKEN_CHECKPOINT_STRIDE,
 		checkpoints,
+		prefixUnits,
 		totalUnits,
 	};
 }
@@ -865,6 +870,7 @@ function tokenUnitsAtOffset(
 	offset: number,
 ): number {
 	const clampedOffset = Math.max(0, Math.min(offset, lookup.textLength));
+	if (lookup.prefixUnits != null) return lookup.prefixUnits[clampedOffset];
 	const blockIndex = Math.floor(clampedOffset / lookup.checkpointStride);
 	let units = lookup.checkpoints[blockIndex];
 	const blockStart = blockIndex * lookup.checkpointStride;
@@ -919,6 +925,16 @@ function offsetForAbsoluteUnits(
 	const blockIndex = Math.max(0, checkpointIndex - 1);
 	let offset = blockIndex * lookup.checkpointStride;
 	let units = lookup.checkpoints[blockIndex];
+	if (lookup.prefixUnits != null) {
+		// Keep the original checkpoint and exact-match rule, including whitespace plateaus.
+		let hi = Math.min(lookup.textLength, offset + lookup.checkpointStride);
+		while (offset < hi) {
+			const mid = (offset + hi) >>> 1;
+			if (lookup.prefixUnits[mid] < targetUnits) offset = mid + 1;
+			else hi = mid;
+		}
+		return offset;
+	}
 	while (offset < lookup.textLength && units < targetUnits) {
 		units += charTokenUnits(text.charCodeAt(offset));
 		offset += 1;

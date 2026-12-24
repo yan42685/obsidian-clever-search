@@ -1021,6 +1021,7 @@ function createMockSearchRuntime(
 ) {
 	const searchMock = jest.fn(search) as unknown as typeof search;
 	return {
+		snapshotForSearch() { return this; },
 		search: searchMock,
 		prepareSearch: (
 			queryText: string,
@@ -1229,6 +1230,75 @@ describe("coverage lexical v3 file search engine", () => {
 			"access",
 		]);
 		expect(matchedFiles[0]?.matchedTerms).toContain("projected");
+	});
+
+	test("full rebuild partitions actual UTF8 source and isolates oversized documents from active", async () => {
+		const builder = require("src/services/search/coverage-lexical-v3/build/builder");
+		const spy = jest.spyOn(builder, "buildResidentHotBaseArtifactsStreaming").mockImplementation(async (documents, _tokenizer, _sink, options) => {
+			const artifacts = buildResidentHotBaseArtifacts(documents.map(document => ({ ...document, content: "small fixture" })));
+			return { ...artifacts, coldEvidenceFlushCount: 0, maxColdEvidenceChunkSize: 0, batchMaxRawTextBytes: 0, pass1Ms: 0, pass2Ms: 0, mergeMs: 0 };
+		});
+		try {
+			for (const contents of [["中".repeat(1_400_000), "文".repeat(1_400_000)], ["x".repeat(8_388_608)]]) {
+				const engine = new CoverageLexicalV3FileSearchEngine();
+				await engine.reIndexAll(contents.map((content, i) => createDocument({docRef:i+1,path:i+".md",content,size:1})));
+				const view = engine.engine.getResidentIndexView();
+				expect(view.shards).toHaveLength(2);
+				expect(view.shardRegistry.at(-1).state).toBe("active");
+				expect(view.shardRegistry.at(-1).sourceBytes).toBeLessThanOrEqual(8_388_608);
+				expect(view.shardRegistry.reduce((n, d) => n+d.docCount,0)).toBe(contents.length);
+				expect(view.shardRegistry.reduce((n, d) => n+d.sourceBytes,0)).toBeGreaterThanOrEqual(contents.reduce((n,c)=>n+Buffer.byteLength(c),0));
+			}
+		} finally { spy.mockRestore(); }
+	});
+
+	test("clearIndex during asynchronous build prevents a stale view publication", async () => {
+		const builder = require("src/services/search/coverage-lexical-v3/build/builder");
+		let release; let entered;
+		const started = new Promise(resolve => {entered=resolve;});
+		const pending = new Promise(resolve => {release=resolve;});
+		const spy = jest.spyOn(builder,"buildResidentHotBaseArtifactsStreaming").mockImplementation(async()=>{entered();return await pending;});
+		try {
+			const engine = new CoverageLexicalV3FileSearchEngine();
+			const job = engine.reIndexAll([createDocument({path:"cancel.md",content:"alpha"})]);
+			await started; engine.clearIndex();
+			release({...buildResidentHotBaseArtifacts([]),coldEvidenceFlushCount:0,maxColdEvidenceChunkSize:0,batchMaxRawTextBytes:0,pass1Ms:0,pass2Ms:0,mergeMs:0});
+			await job;
+			expect(engine.engine.getResidentIndexView()).toBeNull();
+		} finally {spy.mockRestore();}
+	});
+
+	test("maintenance serves an immutable old query view while edits stay serialized", async () => {
+		const engine = new CoverageLexicalV3FileSearchEngine();
+		engine.engine.buildResidentIndexView([createDocument({path:"stable.md",content:"stabletarget"})]);
+		let release, entered;
+		const pending=new Promise(resolve=>{release=resolve;});
+		const started=new Promise(resolve=>{entered=resolve;});
+		engine.runPostSnapshotMaintenanceInternal=jest.fn(async()=>{entered();await pending;});
+		engine.searchFilesInView=jest.fn(async(_request,view)=>view.search("stabletarget").rankedCandidates);
+		engine.applyOverlayRecoveryChangesInternal=jest.fn(async()=>true);
+		const maintenance=engine.runSerializedOverlayTask(()=>engine.runPostSnapshotMaintenance({}));
+		await started;
+		const edit=engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[]});
+		const result=await engine.searchFiles({queryText:"stabletarget",maxItemResults:20,isFuzzy:false,isPrefixMatch:false});
+		expect(result[0].path).toBe("stable.md");
+		expect(engine.applyOverlayRecoveryChangesInternal).not.toHaveBeenCalled();
+		expect(engine.activeSearchReaders).toBe(0);
+		release(); await Promise.all([maintenance,edit]);
+		expect(engine.applyOverlayRecoveryChangesInternal).toHaveBeenCalledTimes(1);
+		expect(engine.maintenanceReadEngine).toBeNull();
+	});
+
+	test("holds a read lease before asynchronous view acquisition and releases on failure", async () => {
+		const engine = new CoverageLexicalV3FileSearchEngine() as any;
+		let rejectRead!: (error: Error) => void;
+		engine.getSearchReadView = jest.fn(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
+		const search = engine.searchFiles({ queryText: "stable", maxItemResults: 20 });
+		expect(engine.activeSearchReaders).toBe(1);
+		const rejected = expect(search).rejects.toThrow("cancelled read");
+		rejectRead(new Error("cancelled read"));
+		await rejected;
+		expect(engine.activeSearchReaders).toBe(0);
 	});
 
 	test("coalesces resident rebuild requests and ignores stale completion", async () => {
@@ -4749,4 +4819,24 @@ test("hydrates Han ranking evidence from doc/block rows without loading full Han
 
 		expect(visible.map((file) => file.path)).toContain("overlap-bigram.md");
 	});
+});
+
+test("clear during cooperative overlay build cancels before evidence and journal publication", async () => {
+ const productionStores = createMemoryCoverageLexicalV3ProductionStores();
+ const artifactStore = createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable(row=>row.id));
+ const overlayJournalStore = new MemoryActiveOverlayJournalStore();
+ const persistentStores = {productionStores,artifactStore,overlayJournalStore,snapshotStore:new MemoryCoverageLexicalV3SnapshotStore()};
+ const evidence = { publishLexicalBodyEvidence: jest.fn(async()=>{}), publishLexicalHanDocEvidence:jest.fn(async()=>{}), publishLexicalHanBodyEvidence:jest.fn(async()=>{}) };
+ const engine = new CoverageLexicalV3FileSearchEngine();
+ engine.getPersistentStores=()=>persistentStores;
+ engine.getFileSnapshotStore=()=>evidence;
+ await engine.reIndexAll([createDocument({path:"base.md",basename:"base",folder:"",content:"base",docRef:1,generation:1})]);
+ for (const f of Object.values(evidence)) f.mockClear();
+ const append = jest.spyOn(overlayJournalStore,"appendOverlayEntries");
+ let calls=0;
+ engine.getDocumentTerms=(text)=>{if(calls++===0)setTimeout(()=>engine.clearIndex(),0);const until=performance.now()+2;while(performance.now()<until){};return text.split(/\s+/)};
+ await engine.applyPersistentRecoveryChanges({deletePaths:[],upsertDocuments:Array.from({length:50},(_,i)=>createDocument({path:`new${i}.md`,basename:`new${i}`,folder:"",content:"\u4e2d\u6587\u8ba1\u5212 alpha beta",docRef:i+2,generation:1}))});
+ expect(engine.getIndexedDocumentCount()).toBe(0);
+ expect(append).not.toHaveBeenCalled();
+ expect(evidence.publishLexicalBodyEvidence).not.toHaveBeenCalled();
 });

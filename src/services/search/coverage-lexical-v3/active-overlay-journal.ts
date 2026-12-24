@@ -8,6 +8,7 @@ import {
 } from "../shared/file-snapshot-store";
 import {
 	buildResidentHotBaseArtifacts,
+	buildResidentHotBaseArtifactsCooperatively,
 	type ResidentHotBaseArtifacts,
 } from "./build";
 import type {
@@ -310,6 +311,24 @@ export function buildOverlayResidentArtifacts(params: {
 		};
 	}
 	const artifacts = buildResidentHotBaseArtifacts(documents, params.tokenizeDocumentText);
+	return assembleOverlayResidentArtifacts(params, artifacts);
+}
+
+/** Keep journal materialization and evidence remapping identical to the synchronous path. */
+export async function buildOverlayResidentArtifactsCooperatively(
+	params: Parameters<typeof buildOverlayResidentArtifacts>[0],
+	isCancelled: () => boolean = () => false,
+): Promise<ActiveOverlayResidentArtifacts> {
+	const documents = materializeOverlayDocuments(params.entries);
+	if (documents.length === 0) return { shard: null, bodyEvidenceRows: [], hanDocEvidenceRows: [], hanBodyEvidenceRows: [] };
+	const artifacts = await buildResidentHotBaseArtifactsCooperatively(documents, params.tokenizeDocumentText, isCancelled);
+	return assembleOverlayResidentArtifacts(params, artifacts);
+}
+
+function assembleOverlayResidentArtifacts(
+	params: Parameters<typeof buildOverlayResidentArtifacts>[0],
+	artifacts: ResidentHotBaseArtifacts,
+): ActiveOverlayResidentArtifacts {
 	const overlayShardId = buildOverlayShardId(params.activeShardId);
 	return {
 		shard: {

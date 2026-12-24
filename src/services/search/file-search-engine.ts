@@ -98,6 +98,7 @@ export interface FileSearchEngine {
 	): Promise<boolean>;
 	searchFiles(request: FileSearchRequest): Promise<MatchedFile[]>;
 	getIndexedDocumentCount?(): number | null;
+	getSearchCacheToken?(): unknown;
 	getDirectSubItems?(
 		queryText: string,
 		path: string,

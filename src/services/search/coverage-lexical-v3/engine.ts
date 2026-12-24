@@ -169,6 +169,18 @@ export class CoverageLexicalV3Engine {
 		this.loadOverlayResidentShard(null);
 	}
 
+	/** A query retains one immutable view and invalidation set across asynchronous hydration. */
+	snapshotForSearch(): CoverageLexicalV3Engine {
+		const snapshot = new CoverageLexicalV3Engine();
+		snapshot.residentIndexView = this.residentIndexView;
+		snapshot.residentBaseByShardKey = this.residentBaseByShardKey;
+		snapshot.invalidatedCandidateKeys = this.invalidatedCandidateKeys;
+		snapshot.fuzzyRescueIndex = this.fuzzyRescueIndex;
+		snapshot.residentColdEvidenceRows = this.residentColdEvidenceRows;
+		snapshot.benchmarkPhaseTrackingEnabled = this.benchmarkPhaseTrackingEnabled;
+		return snapshot;
+	}
+
 	getResidentIndexView(): ResidentIndexView | null {
 		return this.residentIndexView;
 	}
@@ -1271,26 +1283,17 @@ function getOrCreatePackingContextForCandidate(
 }
 
 function buildMergedFuzzyRescueIndex(indexView: ResidentIndexView): ResidentFuzzyRescueIndex {
-	const mergedLookup = new Map<string, Uint32Array>();
-	let indexedMetadataFamilyCount = 0;
-	let bytes = 0;
-	for (const shard of indexView.shards) {
-		const fuzzyRescue = shard.base.fuzzyRescue;
-		if (fuzzyRescue == null) {
-			continue;
-		}
-		indexedMetadataFamilyCount += fuzzyRescue.indexedMetadataFamilyCount;
-		bytes += fuzzyRescue.bytes;
-		for (const [lookupKey, slots] of fuzzyRescue.candidateMetadataShardLocalFamilySlotsByFuzzyLookupKey) {
-			mergedLookup.set(lookupKey, slots);
-		}
+	// Family slots are shard local. Multi-shard recall reads each shard's index;
+	// copying every lookup only to discard it is both expensive and unnecessary.
+	if (indexView.shards.length === 1) {
+		const index = indexView.shards[0].base.fuzzyRescue ?? EMPTY_RESIDENT_FUZZY_RESCUE_INDEX;
+		return { ...index, fuzzyLookupKeyCount: index.candidateMetadataShardLocalFamilySlotsByFuzzyLookupKey.size };
 	}
 	return {
-		candidateMetadataShardLocalFamilySlotsByFuzzyLookupKey:
-			indexView.shards.length === 1 ? mergedLookup : new Map(),
-		indexedMetadataFamilyCount,
-		fuzzyLookupKeyCount: indexView.shards.length === 1 ? mergedLookup.size : 0,
-		bytes,
+		candidateMetadataShardLocalFamilySlotsByFuzzyLookupKey: new Map(),
+		indexedMetadataFamilyCount: indexView.shards.reduce((n, s) => n + (s.base.fuzzyRescue?.indexedMetadataFamilyCount ?? 0), 0),
+		fuzzyLookupKeyCount: 0,
+		bytes: indexView.shards.reduce((n, s) => n + (s.base.fuzzyRescue?.bytes ?? 0), 0),
 	};
 }
 

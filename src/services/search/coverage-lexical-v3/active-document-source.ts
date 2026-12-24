@@ -1,3 +1,4 @@
+import { withMeasuredContentSize } from "./append-planner";
 import type { IndexedDocument } from "src/globals/search-types";
 import type {
 	IndexedMetadataSnapshot,
@@ -98,18 +99,18 @@ export async function loadCurrentActiveDocuments(params: {
 		}
 		const metadata = metadataByPath.get(requestKey);
 		return [
-			{
+			withMeasuredContentSize({
 				docRef: ref.docRef,
 				path: ref.path,
 				generation: ref.generation,
-				size: text.text.length,
+
 				basename: basenameOf(ref.path),
 				folder: folderOf(ref.path),
 				content: text.text,
 				aliases: metadata?.aliasesText ?? "",
 				tags: metadata?.tagsText ?? "",
 				headings: metadata?.headingsText ?? "",
-			} satisfies IndexedDocument,
+			} satisfies IndexedDocument),
 		];
 	});
 	if (missingRefs.length > 0) {

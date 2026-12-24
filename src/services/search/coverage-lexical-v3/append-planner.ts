@@ -77,6 +77,22 @@ export function planActiveShardAppend(
 	};
 }
 
+// Cache is tied to the exact in-memory content value; legacy persisted size is never
+// promoted to an authoritative measurement merely because a generation matches.
+const contentByteMeasurements = new WeakMap<IndexedDocument, Readonly<{ content: string; bytes: number }>>();
+export function measureDocumentContentBytes(document: IndexedDocument): number {
+ const content = document.content ?? "";
+ const previous = contentByteMeasurements.get(document);
+ if (previous?.content === content) return previous.bytes;
+ const bytes = byteLengthUtf8(content);
+ contentByteMeasurements.set(document, { content, bytes });
+ return bytes;
+}
+export function withMeasuredContentSize<T extends IndexedDocument>(document: T): T {
+ document.size = measureDocumentContentBytes(document);
+ return document;
+}
+
 export function estimateDocumentSourceBytes(document: IndexedDocument): number {
 	const metadataBytes =
 		byteLengthUtf8(document.path) +
@@ -85,10 +101,12 @@ export function estimateDocumentSourceBytes(document: IndexedDocument): number {
 		byteLengthUtf8(document.aliases ?? "") +
 		byteLengthUtf8(document.tags ?? "") +
 		byteLengthUtf8(document.headings ?? "");
-	if (document.size != null) {
-		return document.size + metadataBytes;
+	// Materialized text is authoritative: legacy snapshots used JS code units.
+	// Metadata-only refs retain their stored estimate until materialization.
+	if (document.content == null && document.size != null && Number.isFinite(document.size)) {
+		return Math.max(0, document.size) + metadataBytes;
 	}
-	const contentBytes = document.content == null ? 0 : byteLengthUtf8(document.content);
+	const contentBytes = document.content == null ? 0 : measureDocumentContentBytes(document);
 	return contentBytes + metadataBytes;
 }
 
@@ -131,6 +149,6 @@ function createNextActiveShard(
 	};
 }
 
-function byteLengthUtf8(value: string): number {
+export function byteLengthUtf8(value: string): number {
 	return new TextEncoder().encode(value).byteLength;
 }

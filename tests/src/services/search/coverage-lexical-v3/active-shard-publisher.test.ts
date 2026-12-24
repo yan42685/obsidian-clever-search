@@ -547,7 +547,7 @@ describe("coverage lexical v3 active shard publisher", () => {
 			residentShardArtifactStore: artifacts,
 			activeShard: active,
 			currentActiveDocuments: [doc("old.md", "old alpha", 1)],
-			changes: [{ document: { ...doc("huge.md", "h", 99), size: 2000 } }],
+			changes: [{ document: { ...doc("huge.md", "h".repeat(2000), 99), size: 2000 } }],
 			plannerOptions: {
 				sealSourceBytes: 1000,
 				nextShardId: "active-5",

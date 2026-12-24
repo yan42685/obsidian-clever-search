@@ -1,4 +1,4 @@
-# AGENTS
+﻿# AGENTS
 
 ## Design Doc Update Rule
 
@@ -13,5 +13,20 @@
 
 ## Plan Completion Check Rule
 
-- When executing a plan-mode task or a user-provided implementation plan, do a final end-of-task check that every planned item is 100% complete before closing the task.
-- If any plan item is intentionally deferred, blocked, or only partially complete, call that out explicitly in the final status instead of implying the whole plan is done.
+- When executing a plan-mode task or a user-provided implementation plan, do a
+  final end-of-task check that every planned item is 100% complete before
+  closing the task.
+- If any plan item is intentionally deferred, blocked, or only partially
+  complete, call that out explicitly in the final status instead of implying
+  the whole plan is done.
+
+## Validation artifacts and tests
+
+- Use the project-root `tmp/` directory for dated temporary validation runs,
+  generated reports, logs, snapshots, and benchmark output; these files are
+  local artifacts and are not committed by default.
+- Keep `tests/` for maintained regression tests and the smallest necessary
+  fixtures. Tests must run from a clean checkout using tracked files only and
+  must not depend on dated `tmp/` artifacts.
+- Keep ignore rules scoped to `tmp/` or specific generated artifact patterns.
+  Do not ignore all JSON files or the entire `tests/` tree.

@@ -1,4 +1,5 @@
 import {
+	COMPACT_MAX_INPUT_SOURCE_BYTES,
 	DEFAULT_SHARD_SEAL_SOURCE_BYTES,
 	INTERNAL_COMPACT_MIN_SOURCE_BYTES,
 	INTERNAL_COMPACT_MIN_STALE_RATIO,
@@ -130,6 +131,7 @@ export function canInternalCompact(shard: ResidentShardDescriptor): boolean {
 	return (
 		shard.state === "sealed" &&
 		shard.sourceBytes >= INTERNAL_COMPACT_MIN_SOURCE_BYTES &&
+		estimateLiveSourceBytes(shard) <= COMPACT_MAX_INPUT_SOURCE_BYTES &&
 		computeStaleSourceRatio(shard) >= INTERNAL_COMPACT_MIN_STALE_RATIO
 	);
 }

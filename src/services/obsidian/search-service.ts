@@ -66,6 +66,8 @@ function isAbortError(error: unknown): boolean {
 
 @singleton()
 export class SearchService {
+	getLexicalSearchCacheToken(): unknown { return this.lexicalEngine.getSearchCacheToken(); }
+
 	private static readonly LEXICAL_FILE_CANDIDATE_CAP = 48;
 	private static readonly LEXICAL_FILE_CANDIDATE_BONUS = 12;
 	private static readonly LEXICAL_LINE_RERANK_CANDIDATE_CAP = 36;

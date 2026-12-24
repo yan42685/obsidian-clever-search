@@ -41,6 +41,8 @@ export class LexicalEngine {
 		return this.fileSearchEngineFactory.getActiveEngine();
 	}
 
+	getSearchCacheToken(): unknown { return this.fileSearchEngine.getSearchCacheToken?.(); }
+
 	getActiveFileSearchBackend() {
 		return this.fileSearchEngine.backend;
 	}

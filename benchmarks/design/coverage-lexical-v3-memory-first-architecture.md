@@ -1,4 +1,4 @@
-# Coverage Lexical V3 Memory-First Architecture
+﻿# Coverage Lexical V3 Memory-First Architecture
 
 Date: 2026-04-14
 Status: In Progress
@@ -1508,3 +1508,48 @@ Validation completed for this update:
   reads that bypass aligned but stale persisted snapshots.
 - `npm run typecheck:build`, `npm run typecheck:test`, and all `101` Jest suites
   (`703` tests) pass on 2026-08-01.
+
+## 2026-12-24 Main-thread implementation update (partial)
+
+Implemented UTF-8 source measurement reuse tied to the exact materialized content,
+source-bounded full rebuild shards (oversized documents remain sealed and intact),
+immutable-base version-location reuse, removal of discarded multi-shard fuzzy map
+copies, cooperative fold/compact construction, exact-identity artifact reuse, and
+query view leases with UI lexical cache view invalidation. Ranking, candidate
+order/budgets and Chinese enhancement remain unchanged. Existing thresholds were
+retained pending stronger evidence. Web Worker migration is explicitly deferred.
+
+Validation: `tmp/main-thread-final-20261224/regression.json` records 50 suites /
+371 tests; isolated full build and both build/test type checks pass. The matching
+same-corpus measurements and limitations are recorded in `tmp/main-thread-final-20261224/`
+`REPORT.md` and `summary.json`. The deployed root `main.js` was not replaced.
+
+This is not architecture completion. Native sorting/family phases, oversized
+single documents and overlay batch builds retain synchronous spans; yielding has
+throughput overhead. Legacy oversized compaction is deferred rather than migrated.
+Stat provenance, real IndexedDB/renderer lifecycle and fault-injection recovery
+remain unverified; event batching retains its existing policy. No 350MB timing
+extrapolation is supported by the at-most-80MB synthetic runs.
+
+Final validation update: `regression-final.json` passes 50 suites / 372 tests;
+`final-checks.json` records successful build/test type checks, isolated full build
+and extraction. The measured compute slice is byte-identical after the final
+read-lease boundary adjustment (`final-slice-identity.json`). All 27 same-corpus
+candidate/ranked-count/Top20 comparisons match baseline. Main workflows complete
+through 80MB (79,720,000 cumulative UTF-8 body bytes), rebuild through 20MB, and
+all five maintenance concurrency probes pass after a documented fixture timing
+correction. Warm editing improves substantially at 80MB; fold wall time and CPU
+can regress, so this work does not establish an overall throughput improvement.
+See the Chinese report for observed delays, deferred scope and rollback guidance.
+
+### 2026-12-24 fold follow-up: bounded repeated-scan reduction (partial)
+
+Evidence: `tests/fold-followup-20261224/REPORT.md`, `METHODS.md`, `summary.json`. This follow-up adds +50/-6 production lines across three files, keeping the prior implementation and default thresholds. Short-document chunking reuses temporary prefix units (at most 262148 bytes, at most 65536 UTF16 units); large-document checkpoint fallback and exact whitespace/checkpoint semantics remain. Normal overlay application now uses the same cooperative builder and checks recovery generation before evidence/journal publication; clear during computation has a regression test. The restore fallback remains synchronous.
+
+Matched active/64-history-entry folds produce identical current/revised artifacts: 20MB-shaped fixture 826 docs, 80MB-shaped fixture 844 docs, only 320000 overlay body bytes rather than 4MiB. With absolute 250ms query schedules, wall 17742.62→14438.92ms and 18515.42→13458.16ms; generator synchronous spans 10671.18→7827.73ms and 11053.24→7413.74ms. Scheduling spans include foreground query execution and cannot be described as I/O or idle. The original approximately 11s synchronous fold delays queries approximately 10.8s. A 5MB 50-file overlay batch retains similar throughput (797.18→809.15ms) while observed event-loop delay drops 797.97→29.00ms. Some single-sample latency metrics are slightly worse, so no universal responsiveness improvement or hard bound is claimed.
+
+Validation: 51 suites/375 tests, both typechecks, isolated full build, 90 old/new chunk comparisons and byte-identical fold artifacts, nine query candidate/Top20 comparisons. Maximum cumulative synthetic UTF8 body 79720000 bytes; no production index, notes, configuration, deployed bundle or Obsidian access. Main deployment SHA remains bcad41c4ffc438ebcdc208fb7e350929a1e1975030263910e08f8c39e0a19247.
+
+This is not plan completion. Dense availability probes still observe merge loop delay 666.89ms and scheduled query completion 609.48ms; queued edits can wait a full approximately 13.8s maintenance. Legacy oversized live-shard migration, single-document/native sort/family/clone bounds, actual unload transaction cancellation/rollback, real IDB and crash fault injection remain open. No Worker migration or threshold retuning. Stop after the bounded, attributable fix; preserve these residuals for a separately scoped lifecycle/maintenance design rather than stretching this patch.
+
+Additional 50-document buffer delivery probe (4660000 cumulative UTF8 body bytes): event-loop delay 47.68ms while scheduled query completion waits 883.48ms for the pending overlay write; backend batch 909.36ms. This explicitly distinguishes yielding the main thread from logical search availability during normal writes. No change to the established pending-write search fence.

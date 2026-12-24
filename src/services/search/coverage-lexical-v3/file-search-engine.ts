@@ -38,11 +38,13 @@ import type {
 } from "../file-search-engine";
 import {
 	createDexieCoverageLexicalV3ResidentShardArtifactStore,
+	reuseResidentShardArtifacts,
 	type CoverageLexicalV3ResidentShardArtifactStore,
 } from "./artifact-loader";
 import { bootstrapCoverageLexicalV3Engine } from "./bootstrap";
 import {
 	buildOverlayResidentArtifacts,
+	buildOverlayResidentArtifactsCooperatively,
 	createAtomicDexieActiveOverlayJournalStore,
 	type ActiveOverlayJournalStore,
 	type ActiveOverlayResidentArtifacts,
@@ -51,7 +53,9 @@ import {
 	commitActiveOverlayWritePlan,
 	planActiveOverlayChanges,
 } from "./active-overlay-writer";
-import type { ExistingShardDocVersion } from "./append-planner";
+import { splitDocumentsBySourceBytes } from "./active-shard-publisher";
+import { byteLengthUtf8, estimateDocumentSourceBytes } from "./append-planner";
+import { ResidentVersionLookup, type CurrentDocumentVersion } from "./version-lookup";
 import {
 	DexieCompactJobManifestStore,
 	DexieCompactTempArtifactStore,
@@ -118,6 +122,7 @@ import {
 	writeCoverageLexicalV3Snapshot,
 } from "./snapshot";
 import {
+	DEFAULT_SHARD_SEAL_SOURCE_BYTES,
 	buildDefaultShardDescriptor,
 	isReadableShardState,
 	type ResidentShardDescriptor,
@@ -154,7 +159,7 @@ type IndexedDocumentView = Readonly<{
 	folder: string;
 }>;
 
-type CurrentDocumentVersion = ExistingShardDocVersion & Readonly<{ path: string }>;
+
 
 type PendingDocumentContent = Readonly<{
 	generation?: number;
@@ -324,6 +329,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	readonly supportsSerialization = false;
 
 	private engine = new CoverageLexicalV3Engine();
+	private maintenanceReadEngine: CoverageLexicalV3Engine | null = null;
+	private activeSearchReaders = 0;
 	private readonly outerSetting = getInstance(OuterSetting);
 	private readonly documentViewsByPath = new Map<string, IndexedDocumentView>();
 	private readonly pendingDocumentContentsByPath = new Map<string, PendingDocumentContent>();
@@ -338,6 +345,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private lastMaintenanceStats: CoverageLexicalV3LastMaintenanceStats | null = null;
 	private benchmarkPhaseTimingState: CoverageLexicalV3BenchmarkPhaseTimingState | null =
 		null;
+
+	getSearchCacheToken(): unknown { return (this.maintenanceReadEngine ?? this.engine).getResidentIndexView(); }
 
 	async reIndexAll(
 		data: IndexedDocument[] | SerializedFileSearchIndex,
@@ -357,6 +366,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	clearIndex(): void {
+		this.maintenanceReadEngine = null;
 		this.residentRebuildGeneration += 1;
 		this.residentRebuildRequested = false;
 		this.overlayRecoveryGeneration += 1;
@@ -433,8 +443,15 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	async searchFiles(request: FileSearchRequest): Promise<MatchedFile[]> {
-		await this.awaitPendingOverlayRecovery();
-		await this.awaitPendingResidentRebuild();
+		this.activeSearchReaders += 1;
+		try {
+			const searchEngine = await this.getSearchReadView();
+			return await this.searchFilesInView(request, searchEngine);
+		}
+		finally { this.activeSearchReaders -= 1; }
+	}
+
+	private async searchFilesInView(request: FileSearchRequest, searchEngine: CoverageLexicalV3Engine): Promise<MatchedFile[]> {
 		if (this.documentViewsByPath.size === 0) {
 			return [];
 		}
@@ -459,7 +476,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			? nowDebugMs() - fuzzyRescueStartedAtMs
 			: 0;
 		const prepareStartedAtMs = shouldMeasureTiming ? nowDebugMs() : 0;
-		const preparedSearch = this.engine.prepareSearch(queryText, searchTerms, {
+		const preparedSearch = searchEngine.prepareSearch(queryText, searchTerms, {
 			allowPrefixMatch: request.isPrefixMatch,
 			allowFuzzyMatch: request.isFuzzy,
 			maxItemResults: request.maxItemResults,
@@ -467,10 +484,10 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		const prepareMs = shouldMeasureTiming ? nowDebugMs() - prepareStartedAtMs : 0;
 		const hydrateStartedAtMs = shouldMeasureTiming ? nowDebugMs() : 0;
 		const { hydratedEvidenceByCandidateKey } =
-			await this.hydrateRankingEvidenceForCandidates(preparedSearch);
+			await this.hydrateRankingEvidenceForCandidates(preparedSearch, searchEngine);
 		const hydrateMs = shouldMeasureTiming ? nowDebugMs() - hydrateStartedAtMs : 0;
 		const rankStartedAtMs = shouldMeasureTiming ? nowDebugMs() : 0;
-		const result = this.engine.rankPreparedSearch(
+		const result = searchEngine.rankPreparedSearch(
 			preparedSearch,
 			hydratedEvidenceByCandidateKey,
 		);
@@ -478,7 +495,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		const shouldRefineHan = shouldRunHanSurfaceRefine(result);
 		const refineStartedAtMs = shouldMeasureTiming ? nowDebugMs() : 0;
 		const refinedCandidates = shouldRefineHan
-			? await this.refineHanSurfaceCompletion(result, hydratedEvidenceByCandidateKey)
+			? await this.refineHanSurfaceCompletion(result, hydratedEvidenceByCandidateKey, searchEngine)
 			: result.rankedCandidates;
 		const refineMs = shouldMeasureTiming ? nowDebugMs() - refineStartedAtMs : 0;
 		const visibilityFilteredCandidates =
@@ -545,7 +562,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 				{ phase: "prune", durationMs: pruneMs, unitCount: Math.max(visibilityFilteredCandidates.length, 1) },
 				{ phase: "visible", durationMs: visibleMs, unitCount: Math.max(weaklyPrunedCandidates.length, 1) },
 				{ phase: "materialize", durationMs: materializeMs, unitCount: Math.max(matchedFiles.length, 1) },
-			], this.engine.getLastBenchmarkPhaseBreakdown());
+			], searchEngine.getLastBenchmarkPhaseBreakdown());
 		}
 		if (shouldLogDebug) {
 			logCoverageLexicalV3Debug("file-search-engine.searchFiles", {
@@ -607,13 +624,16 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		return this.documentViewsByPath.size;
 	}
 
-	async getDirectSubItems(
-		queryText: string,
-		path: string,
-		maxSubItemResults: number,
-	): Promise<FileSubItem[] | null> {
-		await this.awaitPendingOverlayRecovery();
-		await this.awaitPendingResidentRebuild();
+	async getDirectSubItems(queryText: string, path: string, maxSubItemResults: number): Promise<FileSubItem[] | null> {
+		this.activeSearchReaders += 1;
+		try {
+			const searchEngine = await this.getSearchReadView();
+			return await this.getDirectSubItemsInView(queryText, path, maxSubItemResults, searchEngine);
+		}
+		finally { this.activeSearchReaders -= 1; }
+	}
+
+	private async getDirectSubItemsInView(queryText: string, path: string, maxSubItemResults: number, searchEngine: CoverageLexicalV3Engine): Promise<FileSubItem[] | null> {
 		if (!this.documentViewsByPath.has(path)) {
 			return null;
 		}
@@ -632,16 +652,16 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			true,
 		);
 		const prepareStartedAtMs = shouldLogDebug ? nowDebugMs() : 0;
-		const preparedSearch = this.engine.prepareSearch(trimmedQuery, searchTerms, {
+		const preparedSearch = searchEngine.prepareSearch(trimmedQuery, searchTerms, {
 			maxItemResults: this.outerSetting.ui.maxItemResults,
 		}, fuzzyRescueIndex);
 		const prepareMs = shouldLogDebug ? nowDebugMs() - prepareStartedAtMs : 0;
 		const hydrateStartedAtMs = shouldLogDebug ? nowDebugMs() : 0;
 		const { hydratedEvidenceByCandidateKey } =
-			await this.hydrateRankingEvidenceForCandidates(preparedSearch);
+			await this.hydrateRankingEvidenceForCandidates(preparedSearch, searchEngine);
 		const hydrateMs = shouldLogDebug ? nowDebugMs() - hydrateStartedAtMs : 0;
 		const rankStartedAtMs = shouldLogDebug ? nowDebugMs() : 0;
-		const result = this.engine.rankPreparedSearch(
+		const result = searchEngine.rankPreparedSearch(
 			preparedSearch,
 			hydratedEvidenceByCandidateKey,
 		);
@@ -649,7 +669,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		const shouldRefineHan = shouldRunHanSurfaceRefine(result);
 		const refineStartedAtMs = shouldLogDebug ? nowDebugMs() : 0;
 		const refinedCandidates = shouldRefineHan
-			? await this.refineHanSurfaceCompletion(result, hydratedEvidenceByCandidateKey)
+			? await this.refineHanSurfaceCompletion(result, hydratedEvidenceByCandidateKey, searchEngine)
 			: result.rankedCandidates;
 		const refineMs = shouldLogDebug ? nowDebugMs() - refineStartedAtMs : 0;
 		const candidate = refinedCandidates.find((item) => item.path === path);
@@ -704,7 +724,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			return null;
 		}
 		const residentBase = findResidentBaseForCandidate(
-			this.engine.getResidentIndexView()?.shards ?? [],
+			searchEngine.getResidentIndexView()?.shards ?? [],
 			candidateRecall,
 		);
 		if (residentBase == null) {
@@ -865,7 +885,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		const result = await bootstrapCoverageLexicalV3Engine({
 			engine: restoredEngine,
 			stores: persistentStores.productionStores,
-			residentShardArtifactLoader: persistentStores.artifactStore,
+			residentShardArtifactLoader: reuseResidentShardArtifacts(
+				this.engine.getResidentIndexView(), persistentStores.artifactStore),
 			snapshotStore: persistentStores.snapshotStore,
 			overlayJournalStore: persistentStores.overlayJournalStore,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
@@ -1000,7 +1021,18 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		if (activeShard == null) {
 			return false;
 		}
-		const previousVersionByPath = this.collectCurrentDocumentVersionsByPath();
+		const view = this.engine.getResidentIndexView();
+		const previousVersionByPath = view == null ? this.collectCurrentDocumentVersionsByPath() :
+			this.versionLookup.collect(view,
+				[...changes.deletePaths, ...changes.upsertDocuments.map(document => document.path)],
+				changes.upsertDocuments.flatMap(document => document.docRef == null ? [] : [document.docRef]),
+				(shard, docId) => this.engine.isResidentDocumentInvalidated({
+					shardId: shard.shardId, shardGeneration: shard.generation, base: shard.base, docId,
+				}));
+		const previousVersionsByDocRef = new Map<number, CurrentDocumentVersion>();
+		for (const version of previousVersionByPath.values()) {
+			if (!previousVersionsByDocRef.has(version.docRef)) previousVersionsByDocRef.set(version.docRef, version);
+		}
 		const overlayChanges = [
 			...changes.deletePaths.flatMap((path) => {
 				const previousVersion = previousVersionByPath.get(path);
@@ -1025,7 +1057,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 					previousVersionByPath.get(document.path) ??
 					(document.docRef == null
 						? null
-						: this.findCurrentDocumentVersionByDocRef(document.docRef));
+						: previousVersionsByDocRef.get(document.docRef) ?? null);
 				return {
 					document,
 					previousVersion,
@@ -1048,15 +1080,23 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			changes: overlayChanges,
 			sequenceStart,
 		});
-		const overlayArtifacts = buildOverlayResidentArtifacts({
-			activeShardId: activeShard.shardId,
-			activeShardGeneration: activeShard.generation,
-			entries: [...existingEntries, ...writePlan.entries],
-			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
-		});
+		let overlayArtifacts: ActiveOverlayResidentArtifacts;
+		try {
+			overlayArtifacts = await buildOverlayResidentArtifactsCooperatively({
+				activeShardId: activeShard.shardId,
+				activeShardGeneration: activeShard.generation,
+				entries: [...existingEntries, ...writePlan.entries],
+				tokenizeDocumentText: (text) => this.getDocumentTerms(text),
+			}, () => recoveryGeneration !== this.overlayRecoveryGeneration);
+		} catch (error) {
+			if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
+			throw error;
+		}
+		if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
 		await this.publishOverlayEvidenceForArtifacts(
 			overlayArtifacts,
 		);
+		if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
 		await commitActiveOverlayWritePlan({
 			stores: persistentStores.productionStores,
 			overlayJournalStore: persistentStores.overlayJournalStore,
@@ -1152,6 +1192,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		);
 	}
 
+	private readonly versionLookup = new ResidentVersionLookup();
+
 	private collectCurrentDocumentVersionsByPath(): Map<string, CurrentDocumentVersion> {
 		const indexView = this.engine.getResidentIndexView();
 		const versionsByPath = new Map<string, CurrentDocumentVersion>();
@@ -1244,9 +1286,24 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		await this.runPostSnapshotMaintenance(persistentStores);
 	}
 
-	private async runPostSnapshotMaintenance(
+	private async getSearchReadView(): Promise<CoverageLexicalV3Engine> {
+		if (this.maintenanceReadEngine == null) {
+			await this.awaitPendingOverlayRecovery();
+			await this.awaitPendingResidentRebuild();
+		}
+		return (this.maintenanceReadEngine ?? this.engine).snapshotForSearch();
+	}
+
+	private async runPostSnapshotMaintenance(persistentStores: CoverageLexicalV3PersistentStores): Promise<void> {
+		this.maintenanceReadEngine = this.engine.getResidentIndexView() == null ? null : this.engine.snapshotForSearch();
+		try { await this.runPostSnapshotMaintenanceInternal(persistentStores); }
+		finally { this.maintenanceReadEngine = null; }
+	}
+
+	private async runPostSnapshotMaintenanceInternal(
 		persistentStores: CoverageLexicalV3PersistentStores,
 	): Promise<void> {
+		const maintenanceGeneration = this.overlayRecoveryGeneration;
 		if (
 			persistentStores.storageGcTables == null &&
 			persistentStores.compactJobStore == null &&
@@ -1279,6 +1336,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			coldEvidencePublisher,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
 		});
+		if (maintenanceGeneration !== this.overlayRecoveryGeneration) return;
 		let snapshotManifestsRemoved = 0;
 		let coldEvidenceRowsRemoved = 0;
 		let gcResult: CoverageLexicalV3StorageGcResult | null = null;
@@ -1291,9 +1349,12 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			await healCoverageLexicalV3SnapshotState({
 				snapshotStore: persistentStores.snapshotStore,
 			});
+			if (maintenanceGeneration !== this.overlayRecoveryGeneration) return;
 			await this.reloadRuntimeFromPersistentStores(persistentStores);
 		}
-		if (persistentStores.storageGcTables != null) {
+		// Stop admitting old-view readers before GC; defer collection while any lease is live.
+		this.maintenanceReadEngine = null;
+		if (persistentStores.storageGcTables != null && this.activeSearchReaders === 0) {
 			gcResult = await runCoverageLexicalV3StorageGc({
 				tables: persistentStores.storageGcTables,
 				maxRowsToDelete: 256,
@@ -1444,56 +1505,57 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			return;
 		}
 		const snapshotStore = this.getFileSnapshotStore();
-		const artifacts = await buildResidentHotBaseArtifactsStreaming(
-			documents,
-			(text) => this.getDocumentTerms(text),
-			{
-				publishBodyEvidence: async (rows) => {
-					await snapshotStore.publishLexicalBodyEvidence?.(rows);
-				},
-				publishHanDocEvidence: async (rows) => {
-					await snapshotStore.publishLexicalHanDocEvidence?.(rows);
-				},
-				publishHanBodyEvidence: async (rows) => {
-					await snapshotStore.publishLexicalHanBodyEvidence?.(rows);
-				},
-			},
-			{ onProgress },
-		);
-		if (rebuildGeneration !== this.residentRebuildGeneration) {
-			return;
+		const chunks = splitDocumentsBySourceBytes(documents, DEFAULT_SHARD_SEAL_SOURCE_BYTES);
+		// An oversized document remains intact in a sealed shard; keep the active empty.
+		if (chunks.at(-1)!.reduce((sum, doc) => sum + estimateDocumentSourceBytes(doc), 0) > DEFAULT_SHARD_SEAL_SOURCE_BYTES) {
+			(chunks as IndexedDocument[][]).push([]);
 		}
-		this.engine = new CoverageLexicalV3Engine();
-		this.lastRebuildStats = {
-			coldEvidenceFlushCount: artifacts.coldEvidenceFlushCount,
-			maxColdEvidenceChunkSize: artifacts.maxColdEvidenceChunkSize,
-			batchMaxRawTextBytes: artifacts.batchMaxRawTextBytes,
-			pass1Ms: artifacts.pass1Ms,
-			pass2Ms: artifacts.pass2Ms,
-			mergeMs: artifacts.mergeMs,
-		};
-		const shard = {
-			shardId: DEFAULT_RESIDENT_SHARD_ID,
-			generation: DEFAULT_RESIDENT_SHARD_GENERATION,
-			base: artifacts.base,
-		};
-		const shardRegistry = buildShardDescriptorsForIndexView([shard]);
-		this.engine.loadResidentIndexView({
-			version: 1,
-			shards: [shard],
-			shardRegistry,
-		});
-		this.engine.setFuzzyRescueIndex(artifacts.fuzzyRescueIndex);
-		await snapshotStore.publishLexicalFuzzyRescue?.(
-			artifacts.fuzzyRescueIndex,
-		);
-		this.engine.clearFuzzyRescueIndex();
+		const shards: ResidentShard[] = [];
+		const registry: ResidentShardDescriptor[] = [];
+		const stats = { coldEvidenceFlushCount: 0, maxColdEvidenceChunkSize: 0,
+			batchMaxRawTextBytes: 0, pass1Ms: 0, pass2Ms: 0, mergeMs: 0 };
+		for (let i = 0; i < chunks.length; i++) {
+			if (rebuildGeneration !== this.residentRebuildGeneration) return;
+			const shardId = i === 0 ? DEFAULT_RESIDENT_SHARD_ID : `base-${i}`;
+			const artifacts = await buildResidentHotBaseArtifactsStreaming(chunks[i],
+				(text) => this.getDocumentTerms(text), {
+					publishBodyEvidence: async rows => { await snapshotStore.publishLexicalBodyEvidence?.(rows); },
+					publishHanDocEvidence: async rows => { await snapshotStore.publishLexicalHanDocEvidence?.(rows); },
+					publishHanBodyEvidence: async rows => { await snapshotStore.publishLexicalHanBodyEvidence?.(rows); },
+				}, { onProgress, shardId, shardGeneration: rebuildGeneration,
+					isCancelled: () => rebuildGeneration !== this.residentRebuildGeneration })
+				.catch(error => { if (rebuildGeneration !== this.residentRebuildGeneration) return null; throw error; });
+			if (artifacts == null || rebuildGeneration !== this.residentRebuildGeneration) return;
+			shards.push({ shardId, generation: rebuildGeneration,
+				base: { ...artifacts.base, fuzzyRescue: artifacts.fuzzyRescueIndex } });
+			registry.push({ shardId, generation: rebuildGeneration,
+				state: i === chunks.length - 1 ? "active" : "sealed",
+				sourceBytes: chunks[i].reduce((sum, doc) => sum + estimateDocumentSourceBytes(doc), 0),
+				docCount: chunks[i].length, createdOrder: i, artifactOwner: shardId });
+			stats.coldEvidenceFlushCount += artifacts.coldEvidenceFlushCount;
+			stats.maxColdEvidenceChunkSize = Math.max(stats.maxColdEvidenceChunkSize, artifacts.maxColdEvidenceChunkSize);
+			stats.batchMaxRawTextBytes = Math.max(stats.batchMaxRawTextBytes, artifacts.batchMaxRawTextBytes);
+			stats.pass1Ms += artifacts.pass1Ms; stats.pass2Ms += artifacts.pass2Ms; stats.mergeMs += artifacts.mergeMs;
+		}
+		// Publish one complete view after all async work. Queries retain the old view until here.
+		const singleFuzzy = shards.length === 1 ? shards[0].base.fuzzyRescue : null;
+		if (singleFuzzy != null) shards[0] = { ...shards[0], base: { ...shards[0].base, fuzzyRescue: EMPTY_RESIDENT_FUZZY_RESCUE_INDEX } };
+		const nextEngine = new CoverageLexicalV3Engine();
+		nextEngine.loadResidentIndexView({ version: 1, shards, shardRegistry: registry });
+		if (singleFuzzy != null) {
+			await snapshotStore.publishLexicalFuzzyRescue?.(singleFuzzy);
+			if (rebuildGeneration !== this.residentRebuildGeneration) return;
+			nextEngine.clearFuzzyRescueIndex();
+		}
+		this.engine = nextEngine;
+		this.lastRebuildStats = stats;
 	}
 
 	private async hydrateRankingEvidenceForCandidates(
 		preparedSearch: CoverageLexicalV3PreparedSearch,
+		searchEngine: CoverageLexicalV3Engine = this.engine,
 	): Promise<HydratedRankingEvidence> {
-		const residentShards = this.engine.getResidentIndexView()?.shards ?? [];
+		const residentShards = searchEngine.getResidentIndexView()?.shards ?? [];
 		if (residentShards.length === 0 || preparedSearch.guardedCandidateDocs.length === 0) {
 			return {
 				hydratedEvidenceByCandidateKey: new Map(),
@@ -1613,7 +1675,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			});
 		}
 		return {
-			hydratedEvidenceByCandidateKey: this.engine.hydrateCandidateEvidenceByShard(
+			hydratedEvidenceByCandidateKey: searchEngine.hydrateCandidateEvidenceByShard(
 				preparedSearch.guardedCandidateDocs,
 				sourcesByShardKey,
 			),
@@ -1902,6 +1964,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private async refineHanSurfaceCompletion(
 		result: CoverageLexicalV3SearchResult,
 		hydratedEvidenceByCandidateKey: ReadonlyMap<string, CandidateEvidencePackage>,
+		searchEngine: CoverageLexicalV3Engine = this.engine,
 	): Promise<readonly EvidencePackingProfile[]> {
 		const candidateRecallByCandidateKey = new Map<string, V3CandidateDocRecall>(
 			result.recallState.candidateDocs.map((candidate) => {
@@ -1925,7 +1988,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 				continue;
 			}
 			const residentBase = findResidentBaseForCandidate(
-				this.engine.getResidentIndexView()?.shards ?? [],
+				searchEngine.getResidentIndexView()?.shards ?? [],
 				candidateRecall,
 			);
 			if (residentBase == null) {
@@ -2074,7 +2137,8 @@ function estimateResidentShardSourceBytes(base: ResidentBase): number {
 	let total = 0;
 	for (let docId = 0; docId < base.docTable.docCount; docId += 1) {
 		const path = getDocPath(base, docId);
-		total += path.length;
+		// Registry-less legacy views have no body bytes; this is only a lower bound.
+		total += byteLengthUtf8(path);
 	}
 	return total;
 }

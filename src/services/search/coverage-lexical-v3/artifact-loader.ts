@@ -1,4 +1,4 @@
-import type { ResidentBase, ResidentShard } from "./layout/types";
+import type { ResidentBase, ResidentShard, ResidentIndexView } from "./layout/types";
 import type { ResidentShardDescriptor } from "./shards";
 
 export type CoverageLexicalV3ResidentShardArtifactLoader = Readonly<{
@@ -107,4 +107,18 @@ function buildArtifactRowId(
 	descriptor: Pick<ResidentShardDescriptor, "artifactOwner" | "generation">,
 ): string {
 	return `${descriptor.artifactOwner}@${descriptor.generation}`;
+}
+
+/** Reuse only an exact immutable artifact identity; uncertain identities use the loader. */
+export function reuseResidentShardArtifacts(view: ResidentIndexView | null,
+ loader: CoverageLexicalV3ResidentShardArtifactLoader): CoverageLexicalV3ResidentShardArtifactLoader {
+ const reusable = new Map<string, ResidentShard>();
+ for (const descriptor of view?.shardRegistry ?? []) {
+  const shard = view?.shards.find(s => s.shardId === descriptor.shardId && s.generation === descriptor.generation);
+  if (shard != null && !shard.shardId.endsWith(":overlay"))
+   reusable.set(JSON.stringify([descriptor.shardId, descriptor.artifactOwner, descriptor.generation]), shard);
+ }
+ return { loadResidentShard: async descriptor => reusable.get(JSON.stringify([
+  descriptor.shardId, descriptor.artifactOwner, descriptor.generation,
+ ])) ?? await loader.loadResidentShard(descriptor) };
 }
