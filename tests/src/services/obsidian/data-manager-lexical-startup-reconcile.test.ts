@@ -2050,3 +2050,112 @@ describe("DataManager lexical startup reconcile", () => {
   });
 
 });
+
+
+describe("legacy oversized shard restore advisory", () => {
+  const noticeKey = "searchNotice.legacyOversizedShards";
+  const oldShard = {
+    shardId: "old-base", generation: 1, state: "sealed", sourceBytes: 9 * 1024 * 1024,
+    docCount: 3, createdOrder: 0, artifactOwner: "old-base",
+  };
+  function restoredHarness() {
+    const h = createHarness({ files: [], texts: new Map(), previousIndexedFileRefs: [] });
+    h.manager.shouldForceRefresh = false;
+    h.manager.database.db = { coverageLexicalV3ShardRegistry: {
+      toArray: jest.fn(async () => [oldShard]),
+    } };
+    h.manager.lexicalEngine = {
+      supportsSerializedFileIndex: jest.fn(() => false),
+      supportsPersistentFileIndex: jest.fn(() => true),
+      restorePersistedFileIndex: jest.fn(async () => true),
+      planPersistentRecovery: jest.fn(async () => ({
+        status: "up_to_date", reason: "up_to_date", docsToAdd: [], docsToDelete: [],
+        docsToUpdate: [], docsToMove: [],
+      })),
+      clearIndex: jest.fn(), reIndexAll: jest.fn(),
+    };
+    h.manager.reloadLexicalIndexedFileRefs = jest.fn(async () => {});
+    h.manager.findLexicalStartupFingerprintDriftPaths = jest.fn(async () => new Set());
+    h.manager.buildCurrentLexicalIndexedFileRefs = jest.fn(() => []);
+    h.manager.reindexLexicalEngineWithCurrFiles = jest.fn();
+    return h;
+  }
+  beforeEach(() => MyNotice.clear());
+
+  test("successful restore only advises once per plugin session and leaves the index usable", async () => {
+    const h = restoredHarness();
+    for (let i = 0; i < 2; i++) {
+      const plan = await h.manager.prepareLexicalBootstrapPlan();
+      expect(plan.needsFullReindex).toBe(false);
+      expect(plan.needsRefHeal).toBe(false);
+    }
+    expect(MyNotice.messages).toEqual([noticeKey]);
+    expect(h.database.db.coverageLexicalV3ShardRegistry.toArray).toHaveBeenCalledTimes(1);
+    expect(h.manager.lexicalEngine.clearIndex).not.toHaveBeenCalled();
+    expect(h.manager.lexicalEngine.reIndexAll).not.toHaveBeenCalled();
+    expect(h.manager.reindexLexicalEngineWithCurrFiles).not.toHaveBeenCalled();
+    expect(h.database.clearLexicalQueryEvidenceReadyMarker).not.toHaveBeenCalled();
+    expect(h.database.clearLexicalMutationJournalEntries).not.toHaveBeenCalled();
+    expect(h.database.setLexicalSearchSnapshot).not.toHaveBeenCalled();
+
+    const nextSession = restoredHarness();
+    await nextSession.manager.prepareLexicalBootstrapPlan();
+    expect(MyNotice.messages).toEqual([noticeKey, noticeKey]);
+  });
+
+  test("restore failure never runs the advisory check", async () => {
+    const h = restoredHarness();
+    h.manager.lexicalEngine.restorePersistedFileIndex.mockResolvedValue(false);
+    await h.manager.prepareLexicalBootstrapPlan();
+    expect(h.database.db.coverageLexicalV3ShardRegistry.toArray).not.toHaveBeenCalled();
+    expect(MyNotice.messages).toEqual([]);
+  });
+
+  test("an independently required recovery rebuild does not show the advisory", async () => {
+    const h = restoredHarness();
+    h.manager.lexicalEngine.planPersistentRecovery.mockResolvedValue({
+      status: "needs_full_rebuild", reason: "journal_corruption",
+    });
+    await h.manager.prepareLexicalBootstrapPlan();
+    expect(h.database.db.coverageLexicalV3ShardRegistry.toArray).not.toHaveBeenCalled();
+    expect(MyNotice.messages).toEqual([]);
+  });
+
+  test("registry read failure cannot make a healthy restore fail or request a rebuild", async () => {
+    const h = restoredHarness();
+    h.database.db.coverageLexicalV3ShardRegistry.toArray.mockRejectedValue(new Error("read failed"));
+    const plan = await h.manager.prepareLexicalBootstrapPlan();
+    expect(plan.needsFullReindex).toBe(false);
+    expect(MyNotice.messages).toEqual([]);
+    expect(h.manager.lexicalEngine.clearIndex).not.toHaveBeenCalled();
+  });
+
+  test("unload during the read suppresses the notice", async () => {
+    const h = restoredHarness();
+    let resolveRead;
+    h.database.db.coverageLexicalV3ShardRegistry.toArray.mockImplementation(() =>
+      new Promise(resolve => { resolveRead = resolve; }));
+    const pending = h.manager.noticeLegacyOversizedShards();
+    h.manager.isUnloaded = true;
+    resolveRead([oldShard]);
+    await pending;
+    expect(MyNotice.messages).toEqual([]);
+  });
+
+  test("concurrent checks cannot duplicate the notice", async () => {
+    const h = restoredHarness();
+    await Promise.all([h.manager.noticeLegacyOversizedShards(), h.manager.noticeLegacyOversizedShards()]);
+    expect(MyNotice.messages).toEqual([noticeKey]);
+  });
+
+  test.each([
+    { ...oldShard, sourceBytes: 8 * 1024 * 1024 },
+    { ...oldShard, docCount: 1 },
+  ])("normal partitions and single oversized files remain silent: %j", async (row) => {
+    const h = restoredHarness();
+    h.database.db.coverageLexicalV3ShardRegistry.toArray.mockResolvedValue([row]);
+    const plan = await h.manager.prepareLexicalBootstrapPlan();
+    expect(plan.needsFullReindex).toBe(false);
+    expect(MyNotice.messages).toEqual([]);
+  });
+});

@@ -50,6 +50,7 @@ import {
 } from "src/services/search/hybrid/runtime-control";
 import type { FileSearchEngine } from "src/services/search/file-search-engine";
 import { LexicalEngine } from "src/services/search/lexical-engine";
+import { hasLegacyOversizedShards } from "src/services/search/coverage-lexical-v3/legacy-shard-detection";
 import type {
   PersistentFileIndexRecoveryPlan,
   SerializedFileSearchIndex,
@@ -501,6 +502,7 @@ export class DataManager {
   private hybridFreshnessMaintenanceQueued = false;
   private inVaultSearchFlushCallback: EventCallback | null = null;
   private lexicalIndexFailureNotice: Notice | null = null;
+  private legacyOversizedShardNoticeShown = false;
   private lexicalFailureRetryInFlight = false;
   private lexicalStartupFailureRetryPending = false;
   private lexicalStartupPendingOperations: DocOperation[] = [];
@@ -3166,6 +3168,7 @@ export class DataManager {
           persistentRecoveryPlan,
         };
       }
+      await this.noticeLegacyOversizedShards();
       return {
         needsFullReindex: false,
         needsRefHeal:
@@ -3237,6 +3240,20 @@ export class DataManager {
         this.lexicalStartupFingerprintDriftPaths.size > 0,
       persistentRecoveryPlan: null,
     };
+  }
+
+  private async noticeLegacyOversizedShards(): Promise<void> {
+    if (this.legacyOversizedShardNoticeShown || this.isUnloaded) return;
+    try {
+      const registry = await this.database.db.coverageLexicalV3ShardRegistry.toArray();
+      if (this.legacyOversizedShardNoticeShown || this.isUnloaded ||
+          !hasLegacyOversizedShards(registry)) return;
+      this.legacyOversizedShardNoticeShown = true;
+      new MyNotice(t("searchNotice.legacyOversizedShards"), 12000);
+    } catch (error) {
+      // An advisory check must never fail index restore or request a rebuild.
+      logger.warn("Could not check for legacy oversized lexical shards:", error);
+    }
   }
 
   private shouldForceLexicalRebuildAfterSnapshotRestore(): boolean {

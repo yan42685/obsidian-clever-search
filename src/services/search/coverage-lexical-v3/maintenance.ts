@@ -1,3 +1,4 @@
+import { yieldToSearch } from "./yield-to-search";
 import { withMeasuredContentSize, estimateDocumentSourceBytes } from "./append-planner";
 import type { IndexedDocument } from "src/globals/search-types";
 import { buildIndexedSnapshotRequestKey } from "src/services/search/shared/file-snapshot-store";
@@ -259,6 +260,7 @@ async function maybeRunOneCompactJob(params: {
 		hanBodyEvidenceRows: coldRows.hanBodyEvidenceRows,
 		createdAt: params.now,
 	});
+	await yieldToSearch();
 	const readyJob = { ...job, status: "ready_to_commit" as const, updatedAt: params.now };
 	await params.compactJobStore.saveJob(readyJob);
 	await commitCompactTempArtifact({

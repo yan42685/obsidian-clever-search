@@ -82,6 +82,38 @@ function job(status: CompactJobManifest["status"]): CompactJobManifest {
 }
 
 describe("coverage lexical v3 compact executor", () => {
+	test("commit yields to queued readers between artifact phases without exposing the output registry early", async () => {
+		const stores = createMemoryCoverageLexicalV3ProductionStores({ registry: [descriptor("sealed-1", "sealed"), descriptor("sealed-2", "sealed")] });
+		const temp = { jobId: "job-ready_to_commit", outputShardId: "sealed-3", outputDescriptor: descriptor("sealed-3", "sealed"), shard: residentShard("sealed-3", [doc("merged.md", "merged target", 3)]), createdAt: 1 };
+		const phases: string[] = [];
+		const readers: Promise<void>[] = [];
+		const queueReader = (phase: string) => readers.push(new Promise<void>((resolve, reject) => setTimeout(async () => {
+			try {
+				expect((await stores.shardRegistry.loadRegistry()).map(shard => shard.shardId)).not.toContain("sealed-3");
+				phases.push(phase); resolve();
+			} catch (error) { reject(error); }
+		}, 0)));
+		const result = await commitCompactTempArtifact({
+			stores,
+			jobStore: new MemoryCompactJobManifestStore(),
+			tempArtifactStore: {
+				saveTempArtifact: async () => undefined,
+				loadTempArtifact: async () => { queueReader("loaded"); return temp; },
+				removeTempArtifact: async () => undefined,
+			},
+			residentShardArtifactStore: {
+				loadResidentShard: async () => undefined,
+				removeResidentShardArtifact: async () => undefined,
+				publishResidentShardArtifact: async () => { expect(phases).toEqual(["loaded"]); queueReader("published"); },
+			},
+			job: job("ready_to_commit"), outputDescriptor: temp.outputDescriptor,
+		});
+		await Promise.all(readers);
+		expect(result.committed).toBe(true);
+		expect(phases).toEqual(["loaded", "published"]);
+		expect((await stores.shardRegistry.loadRegistry()).find(shard => shard.shardId === "sealed-3")?.state).toBe("sealed");
+	});
+
 	test("temp artifact is not visible until atomic registry commit", async () => {
 		const stores = createMemoryCoverageLexicalV3ProductionStores({
 			registry: [descriptor("sealed-1", "sealed"), descriptor("sealed-2", "sealed")],

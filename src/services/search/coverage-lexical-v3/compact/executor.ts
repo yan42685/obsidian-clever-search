@@ -1,3 +1,4 @@
+import { yieldToSearch } from "../yield-to-search";
 import type { CoverageLexicalV3ResidentShardArtifactStore } from "../artifact-loader";
 import type { ActiveShardColdEvidencePublisher } from "../active-shard-publisher";
 import type { ResidentShardDescriptor } from "../shards";
@@ -29,12 +30,15 @@ export async function commitCompactTempArtifact(params: {
 		await params.jobStore.saveJob(failedJob);
 		return { committed: false, job: failedJob, commitMs: Date.now() - startedAt };
 	}
+	await yieldToSearch();
 	await publishTempArtifactColdEvidence(params.coldEvidencePublisher, tempArtifact);
+	await yieldToSearch();
 	await params.residentShardArtifactStore.publishResidentShardArtifact({
 		descriptor: params.outputDescriptor,
 		shard: tempArtifact.shard,
 		createdAt: params.now ?? Date.now(),
 	});
+	await yieldToSearch();
 	const registry = await params.stores.shardRegistry.loadRegistry();
 	const inputShardIds = new Set(params.job.inputShardIds);
 	const garbageInputDescriptors = registry

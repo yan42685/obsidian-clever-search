@@ -1553,3 +1553,65 @@ Validation: 51 suites/375 tests, both typechecks, isolated full build, 90 old/ne
 This is not plan completion. Dense availability probes still observe merge loop delay 666.89ms and scheduled query completion 609.48ms; queued edits can wait a full approximately 13.8s maintenance. Legacy oversized live-shard migration, single-document/native sort/family/clone bounds, actual unload transaction cancellation/rollback, real IDB and crash fault injection remain open. No Worker migration or threshold retuning. Stop after the bounded, attributable fix; preserve these residuals for a separately scoped lifecycle/maintenance design rather than stretching this patch.
 
 Additional 50-document buffer delivery probe (4660000 cumulative UTF8 body bytes): event-loop delay 47.68ms while scheduled query completion waits 883.48ms for the pending overlay write; backend batch 909.36ms. This explicitly distinguishes yielding the main thread from logical search availability during normal writes. No change to the established pending-write search fence.
+
+
+### 2026-12-24 stage 4: legacy oversized-shard advisory (complete)
+
+Successful persistent restore now reads the shard registry and advises a manual
+one-time full reindex when a readable, non-overlay shard has multiple documents
+and sourceBytes strictly greater than the historical 8 MiB limit. This historical
+boundary is fixed independently of future shard/overlay tuning. Single oversized
+documents, normal partitions, garbage and compact-temp rows remain silent.
+
+The localized notice appears at most once per plugin session. This check only
+reads registry metadata; it does not migrate, clear or rebuild the index, change
+recovery plans, or write settings/journals. Registry-read failure preserves normal
+startup, and unload suppresses a pending notice. Two pre-existing uncommitted
+file-search-engine getter changes remain untouched and are not dependencies.
+
+Validation: 105 suites / 763 tests pass, including 23 new detector and startup
+advisory cases; production build and both typechecks pass in an isolated tracked
+HEAD plus this patch, excluding those pre-existing getter changes. Evidence is in
+`tmp/stage4-legacy-shard-advisory-20261224/`. No Obsidian/UI runtime or real index
+was opened; real renderer notice display remains unverified. Stage 2/3 work and
+Worker migration are outside this completed advisory stage.
+
+
+### 2026-12-24 stage 2: Merge and overlay query availability (complete, bounded scope)
+
+Compact now yields between large temporary-record/cold-evidence/resident persistence
+operations without changing job, registry or journal publication ordering. Normal
+overlay writes retain an immutable prior search view and cache token until runtime
+publication; clear/failure releases it. Direct subitems retain the committed-overlay
+fence. Attributable production changes: +26/-6 across four files.
+
+Two matched 4,400,000-byte synthetic-corpus runs reduce Merge loop maxima from
+640/714ms to 230/201ms and scheduled query waits from 554/611ms to 134/107ms.
+Fifty-document batch query waits fall from 848/938ms to 30/18ms; last-modify to
+backend publication remains about 3.6–3.7s with existing debounce/buffering. Merge
+wall time has mixed results, and edits still queue behind maintenance for about
+14s. Individual native clone/build phases retain synchronous spans; no hard latency
+bound, full-ranked UI performance or real IndexedDB claim is made. See
+`tmp/stage2-main-thread-20261224/REPORT.md` and the paired raw results.
+
+Validation: 105 suites / 767 tests, isolated production build and both typechecks
+pass. Four new regression cases cover old ranked reads/cache publication, clear,
+failure cleanup and registry invisibility across host yields. The two pre-existing
+unknown getter/interface edits remain untouched and excluded from isolated checks;
+stage 4 source/tests remain byte-identical. No commit, push or deployment.
+
+### 2026-12-24 stage 3: threshold A/B assessment (complete; defaults retained)
+
+Eight bounded fixed-corpus experiments compare 2/4/8MiB shard seals, 32/64/128
+overlay entries, and an independent 2/4/8MiB overlay-source trigger scenario.
+All final document generations/counts, stable rare-query complete ranking, and
+concurrent availability checks pass. More frequent folds cost more maintenance;
+smaller shards reduce the active-fold cost for this one small corpus.
+
+Retain production defaults: 8MiB seal and 64 entries or 4MiB overlay source. The
+single-run small-corpus results lack large-library, broad Top20, renderer/IDB and
+production-GC evidence; clone-backed tables retain historical artifacts, so their
+RSS is not real plugin steady-state memory. Stage 3 changes no production lines.
+Historical legacy-shard detection remains independently fixed at 8MiB. Full data,
+failed-fixture provenance and limitations: `tmp/stage3-threshold-ab-20261224/REPORT.md`.
+Worker migration and further lifecycle/maintenance design remain deferred.

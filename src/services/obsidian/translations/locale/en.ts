@@ -13,6 +13,7 @@ export default {
 	// notification
 	"Reindexing...": "Reindexing...",
 	"Indexing finished": "Indexing finished",
+	"searchNotice.legacyOversizedShards": "An older lexical index contains oversized shards. Search remains available. To improve responsiveness, run Reindex once in Clever Search settings when convenient; no rebuild starts automatically.",
 	"searchNotice.indexRefreshFailed": "Could not finish updating the search index. See the console for details.",
 	"searchNotice.lexicalIndexingProgressPrefix": "Indexed ",
 	"searchNotice.lexicalIndexingProgressSuffix": "",

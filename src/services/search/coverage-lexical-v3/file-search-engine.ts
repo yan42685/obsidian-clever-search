@@ -330,6 +330,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 
 	private engine = new CoverageLexicalV3Engine();
 	private maintenanceReadEngine: CoverageLexicalV3Engine | null = null;
+	private overlayReadEngine: CoverageLexicalV3Engine | null = null;
 	private activeSearchReaders = 0;
 	private readonly outerSetting = getInstance(OuterSetting);
 	private readonly documentViewsByPath = new Map<string, IndexedDocumentView>();
@@ -346,7 +347,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private benchmarkPhaseTimingState: CoverageLexicalV3BenchmarkPhaseTimingState | null =
 		null;
 
-	getSearchCacheToken(): unknown { return (this.maintenanceReadEngine ?? this.engine).getResidentIndexView(); }
+	getSearchCacheToken(): unknown { return (this.maintenanceReadEngine ?? this.overlayReadEngine ?? this.engine).getResidentIndexView(); }
 
 	async reIndexAll(
 		data: IndexedDocument[] | SerializedFileSearchIndex,
@@ -367,6 +368,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 
 	clearIndex(): void {
 		this.maintenanceReadEngine = null;
+		this.overlayReadEngine = null;
 		this.residentRebuildGeneration += 1;
 		this.residentRebuildRequested = false;
 		this.overlayRecoveryGeneration += 1;
@@ -624,9 +626,12 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		return this.documentViewsByPath.size;
 	}
 
+
 	async getDirectSubItems(queryText: string, path: string, maxSubItemResults: number): Promise<FileSubItem[] | null> {
 		this.activeSearchReaders += 1;
 		try {
+			// Subitems also consume mutable document metadata and require the committed overlay.
+			if (this.maintenanceReadEngine == null) await this.awaitPendingOverlayRecovery();
 			const searchEngine = await this.getSearchReadView();
 			return await this.getDirectSubItemsInView(queryText, path, maxSubItemResults, searchEngine);
 		}
@@ -996,9 +1001,14 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		changes: PersistentFileIndexRecoveryChanges,
 	): Promise<boolean> {
 		const recoveryGeneration = this.overlayRecoveryGeneration;
-		return await this.runSerializedOverlayTask(() =>
-				this.applyOverlayRecoveryChangesInternal(changes, recoveryGeneration),
-		);
+		return await this.runSerializedOverlayTask(async () => {
+			if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
+			// Readers retain the previous immutable view until journal + runtime publication.
+			const readEngine = this.engine.getResidentIndexView() == null ? null : this.engine.snapshotForSearch();
+			this.overlayReadEngine = readEngine;
+			try { return await this.applyOverlayRecoveryChangesInternal(changes, recoveryGeneration); }
+			finally { if (this.overlayReadEngine === readEngine) this.overlayReadEngine = null; }
+		});
 	}
 
 	private async runSerializedOverlayTask<T>(task: () => Promise<T>): Promise<T> {
@@ -1287,11 +1297,11 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	private async getSearchReadView(): Promise<CoverageLexicalV3Engine> {
-		if (this.maintenanceReadEngine == null) {
+		if (this.maintenanceReadEngine == null && this.overlayReadEngine == null) {
 			await this.awaitPendingOverlayRecovery();
 			await this.awaitPendingResidentRebuild();
 		}
-		return (this.maintenanceReadEngine ?? this.engine).snapshotForSearch();
+		return (this.maintenanceReadEngine ?? this.overlayReadEngine ?? this.engine).snapshotForSearch();
 	}
 
 	private async runPostSnapshotMaintenance(persistentStores: CoverageLexicalV3PersistentStores): Promise<void> {

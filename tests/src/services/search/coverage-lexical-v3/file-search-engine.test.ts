@@ -1289,6 +1289,53 @@ describe("coverage lexical v3 file search engine", () => {
 		expect(engine.maintenanceReadEngine).toBeNull();
 	});
 
+
+	test("overlay writes serve the old ranked view and publish the new cache token only after commit", async () => {
+		const engine = new CoverageLexicalV3FileSearchEngine();
+		const original = createDocument({ docRef: 1, path: "stable.md", basename: "oldtarget", content: "oldtarget", generation: 1 });
+		await engine.reIndexAll([original]);
+		const persistentStores = {
+			productionStores: createMemoryCoverageLexicalV3ProductionStores(),
+			overlayJournalStore: new MemoryActiveOverlayJournalStore(),
+		};
+		engine.getPersistentStores = () => persistentStores;
+		let release, entered;
+		const pending = new Promise(resolve => { release = resolve; });
+		const started = new Promise(resolve => { entered = resolve; });
+		engine.publishOverlayEvidenceForArtifacts = jest.fn(async () => { entered(); await pending; });
+		const oldToken = engine.getSearchCacheToken();
+		const write = engine.applyOverlayRecoveryChanges({ deletePaths: [], upsertDocuments: [{ ...original, basename: "newtarget", content: "newtarget", generation: 2 }] });
+		await started;
+		try {
+			expect(engine.getSearchCacheToken()).toBe(oldToken);
+			const results = await engine.searchFiles({ queryText: "oldtarget", isFuzzy: false, isPrefixMatch: false, maxItemResults: 10 });
+			expect(results.map(result => result.path)).toEqual(["stable.md"]);
+			expect((await engine.getSearchReadView()).search("newtarget").rankedCandidates).toHaveLength(0);
+		} finally { release(); await write; }
+		expect(engine.overlayReadEngine).toBeNull();
+		expect(engine.getSearchCacheToken()).not.toBe(oldToken);
+		const view = await engine.getSearchReadView();
+		expect(view.search("newtarget").rankedCandidates.map(result => result.path)).toEqual(["stable.md"]);
+		expect(view.search("oldtarget").rankedCandidates).toHaveLength(0);
+	});
+
+	test.each(["reject", "clear"])("overlay read view is released after %s", async mode => {
+		const engine = new CoverageLexicalV3FileSearchEngine();
+		engine.engine.buildResidentIndexView([createDocument({ path: "stable.md", content: "oldtarget" })]);
+		let release, entered;
+		const started = new Promise(resolve => { entered = resolve; });
+		const pending = new Promise(resolve => { release = resolve; });
+		engine.applyOverlayRecoveryChangesInternal = jest.fn(async () => { entered(); await pending; if (mode === "reject") throw new Error("write failed"); return true; });
+		const write = engine.applyOverlayRecoveryChanges({ deletePaths: [], upsertDocuments: [] });
+		await started;
+		expect(engine.overlayReadEngine).not.toBeNull();
+		if (mode === "clear") { engine.clearIndex(); expect(engine.overlayReadEngine).toBeNull(); }
+		release();
+		if (mode === "reject") await expect(write).rejects.toThrow("write failed"); else await write;
+		expect(engine.overlayReadEngine).toBeNull();
+		if (mode === "clear") expect((await engine.getSearchReadView()).getResidentIndexView()).toBeNull();
+	});
+
 	test("holds a read lease before asynchronous view acquisition and releases on failure", async () => {
 		const engine = new CoverageLexicalV3FileSearchEngine() as any;
 		let rejectRead!: (error: Error) => void;
