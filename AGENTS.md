@@ -28,5 +28,9 @@
 - Keep `tests/` for maintained regression tests and the smallest necessary
   fixtures. Tests must run from a clean checkout using tracked files only and
   must not depend on dated `tmp/` artifacts.
+- Name maintained test directories by behavior or component, without run dates.
+- Keep fixed fixtures small and tracked under non-dated `tests/` paths; put
+  temporary benchmark corpora, generated baselines, and run-specific snapshots
+  in `tmp/`.
 - Keep ignore rules scoped to `tmp/` or specific generated artifact patterns.
   Do not ignore all JSON files or the entire `tests/` tree.
