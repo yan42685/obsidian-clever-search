@@ -42,8 +42,7 @@ jobs:
         if: steps.latest_tag.outputs.should_release == 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: 8.12.1
-          run_install: true
+          version: 9.15.9
 
       - name: Use Node.js
         if: steps.latest_tag.outputs.should_release == 'true'
@@ -57,7 +56,7 @@ jobs:
         id: build
         run: |
           # 1. 编译项目
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm run build
 
           # 2. 获取当前 tag 名称，例如 0.2.20

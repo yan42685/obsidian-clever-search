@@ -1,6 +1,7 @@
 {
 	"name": "obsidian-clever-search",
 	"version": "0.1.0",
+	"packageManager": "pnpm@9.15.9",
 	"description": "An obsidian search plugin that tunes your knowledge base to the rhythm of your fingertips.",
 	"main": "main.js",
 	"scripts": {
