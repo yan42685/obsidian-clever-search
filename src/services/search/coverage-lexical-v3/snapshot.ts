@@ -3,7 +3,7 @@ import {
 	type CoverageLexicalV3ResidentShardArtifactLoader,
 } from "./artifact-loader";
 import {
-	buildOverlayResidentShard,
+	buildOverlayResidentArtifactsCooperatively,
 	type ActiveOverlayJournalEntry,
 	type ActiveOverlayJournalStore,
 } from "./active-overlay-journal";
@@ -11,6 +11,7 @@ import { planStartupRegistrySafety } from "./compact";
 import type { CoverageLexicalV3Engine } from "./engine";
 import type { ResidentIndexView } from "./layout/types";
 import type { V3DocumentTokenizer } from "./query";
+import type { CompactBuildOptions } from "./compact/build-client";
 import { isReadableShardState, type ResidentShardDescriptor } from "./shards";
 import type { CoverageLexicalV3ProductionStores } from "./stores";
 
@@ -276,6 +277,7 @@ export async function restoreCoverageLexicalV3Snapshot(params: {
 	residentShardArtifactLoader: CoverageLexicalV3ResidentShardArtifactLoader;
 	overlayJournalStore: ActiveOverlayJournalStore;
 	tokenizeDocumentText?: V3DocumentTokenizer;
+	overlayBuildOptions?: CompactBuildOptions;
 }): Promise<CoverageLexicalV3SnapshotRestoreResult> {
 	const manifest = await params.snapshotStore.loadLatestCommittedManifest();
 	if (manifest == null) {
@@ -334,12 +336,13 @@ export async function restoreCoverageLexicalV3Snapshot(params: {
 	params.engine.loadShardInvalidations(await params.stores.invalidations.loadInvalidations());
 	if (overlayEntries.length > 0) {
 		params.engine.loadOverlayResidentShard(
-			buildOverlayResidentShard({
+			(await buildOverlayResidentArtifactsCooperatively({
 				activeShardId: overlayEntries[0].activeShardId,
 				activeShardGeneration: overlayEntries[0].activeShardGeneration,
 				entries: overlayEntries,
 				tokenizeDocumentText: params.tokenizeDocumentText,
-			}),
+				buildOptions: params.overlayBuildOptions,
+			})).shard,
 		);
 	} else {
 		params.engine.clearOverlayResidentShard();

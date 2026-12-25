@@ -117,6 +117,7 @@ export interface FileSearchEngine {
 		changes: PersistentFileIndexRecoveryChanges,
 	): Promise<boolean>;
 	persistFileIndexArtifact?(): Promise<void>;
+	notifyRecoveryReferencesReleased?(): void;
 	clearPersistedFileIndexArtifact?(): Promise<void>;
 	notifyIndexedTextsCommitted?(
 		files: ReadonlyArray<{

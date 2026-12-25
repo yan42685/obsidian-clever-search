@@ -7,6 +7,7 @@ import type { CoverageLexicalV3Engine } from "./engine";
 import type { ResidentIndexView } from "./layout/types";
 import type { ActiveOverlayJournalStore } from "./active-overlay-journal";
 import type { V3DocumentTokenizer } from "./query";
+import type { CompactBuildOptions } from "./compact/build-client";
 import { isReadableShardState } from "./shards";
 import {
 	restoreCoverageLexicalV3Snapshot,
@@ -35,6 +36,7 @@ export async function bootstrapCoverageLexicalV3Engine(params: {
 	snapshotStore?: CoverageLexicalV3SnapshotStore;
 	overlayJournalStore?: ActiveOverlayJournalStore;
 	tokenizeDocumentText?: V3DocumentTokenizer;
+ overlayBuildOptions?: CompactBuildOptions;
 }): Promise<CoverageLexicalV3BootstrapResult> {
 	if (params.snapshotStore != null && params.overlayJournalStore != null) {
 		const snapshotRestore = await restoreCoverageLexicalV3Snapshot({
@@ -44,6 +46,7 @@ export async function bootstrapCoverageLexicalV3Engine(params: {
 			residentShardArtifactLoader: params.residentShardArtifactLoader,
 			overlayJournalStore: params.overlayJournalStore,
 			tokenizeDocumentText: params.tokenizeDocumentText,
+			overlayBuildOptions: params.overlayBuildOptions,
 		});
 		if (snapshotRestore.restored) {
 			return {

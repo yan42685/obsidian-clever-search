@@ -250,6 +250,10 @@ export class LexicalEngine {
 		return await this.fileSearchEngine.planPersistentRecovery(currentIndexedRefs);
 	}
 
+  notifyRecoveryReferencesReleased(): void {
+    this.fileSearchEngine.notifyRecoveryReferencesReleased?.();
+  }
+
   async persistFileIndexArtifact(): Promise<void> {
     await this.fileSearchEngine.persistFileIndexArtifact?.();
   }

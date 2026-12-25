@@ -685,6 +685,38 @@ describe("FileSnapshotStore", () => {
     mockInstanceMap.clear();
   });
 
+  test("cold evidence yields between bounded writes and rejects incomplete persistence", async () => {
+    const { store, database } = createStoreHarness();
+    const rows = Array.from({ length: 300 }, (_, blockOrdinal) => ({
+      id: buildLexicalBlockEvidenceRowId({ ...DEFAULT_TEST_SHARD_OWNER, docRef: 1, generation: 1, blockOrdinal }),
+      ...DEFAULT_TEST_SHARD_OWNER, docRef: 1, generation: 1, blockOrdinal,
+      exactShardLocalFamilySlots: [3], exactTokenPositions: [blockOrdinal],
+      supportShardLocalFamilySlots: [3], familySupportMaskByEntry: [1],
+    }));
+    const observed = [];
+    const put = database.db.lexicalBodyEvidence.bulkPut.bind(database.db.lexicalBodyEvidence);
+    let task = 0;
+    const timer = setInterval(() => task++, 0);
+    const spy = jest.spyOn(database.db.lexicalBodyEvidence, "bulkPut").mockImplementation(async batch => {
+      observed.push({ size: batch.length, task });
+      return await put(batch);
+    });
+    try { await store.publishLexicalBodyEvidence(rows); } finally { clearInterval(timer); }
+    expect(observed.map(x => x.size)).toEqual([128, 128, 44]);
+    expect(observed[1].task).toBeGreaterThan(observed[0].task);
+    expect(observed[2].task).toBeGreaterThan(observed[1].task);
+    const decoded = await store.readLexicalBodyEvidenceForBlocks(rows);
+    expect(decoded.size).toBe(300);
+    expect(decoded.get(rows[299].id).exactTokenPositions).toEqual([299]);
+    database.db.lexicalBodyEvidence.rows.clear();
+    spy.mockImplementationOnce(batch => put(batch)).mockRejectedValueOnce(new Error("IDB failed"));
+    await expect(store.publishLexicalBodyEvidence(rows)).rejects.toThrow("IDB failed");
+    expect(database.db.lexicalBodyEvidence.rows.size).toBe(128);
+    expect(database.db.lexicalBodyEvidence.rows.has(rows[299].id)).toBe(false);
+    await store.publishLexicalBodyEvidence(rows);
+    expect(database.db.lexicalBodyEvidence.rows.size).toBe(300);
+  });
+
   test("readCurrentTexts falls back to latest vault text for current reads", async () => {
     const file = new TFile("docs/live.md", "latest body", 200);
     const { store, vault } = createStoreHarness({

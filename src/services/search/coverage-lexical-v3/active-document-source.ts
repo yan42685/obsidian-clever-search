@@ -67,6 +67,8 @@ export async function loadCurrentActiveDocuments(params: {
 	activeShard: ResidentShardDescriptor;
 	residentShardArtifactLoader: CoverageLexicalV3ResidentShardArtifactLoader;
 	indexedSnapshotReader: ActiveShardIndexedSnapshotReader;
+	/** Full journal replacements/deletions make these base versions unnecessary. */
+	supersededDocRefs?: ReadonlySet<number>;
 }): Promise<readonly IndexedDocument[]> {
 	if (params.activeShard.state !== "active") {
 		throw new Error("loadCurrentActiveDocuments requires an active shard");
@@ -83,7 +85,9 @@ export async function loadCurrentActiveDocuments(params: {
 			},
 		]);
 	}
-	const refs = extractResidentDocumentRefs(activeResidentShard.base);
+	const refs = extractResidentDocumentRefs(activeResidentShard.base).filter(
+		ref => !params.supersededDocRefs?.has(ref.docRef),
+	);
 	const requests = refs.map((ref) => ({ path: ref.path, generation: ref.generation }));
 	const [textsByPath, metadataByPath] = await Promise.all([
 		params.indexedSnapshotReader.readIndexedTextSnapshots(requests),

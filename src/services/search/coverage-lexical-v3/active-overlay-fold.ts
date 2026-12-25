@@ -80,6 +80,10 @@ export async function runActiveOverlayFoldMaintenanceJob(params: {
 		activeShard: params.activeShard,
 		residentShardArtifactLoader: params.residentShardArtifactStore,
 		indexedSnapshotReader: params.indexedSnapshotReader,
+		supersededDocRefs: new Set(entries.flatMap(entry => [
+			...(entry.previousVersion == null ? [] : [entry.previousVersion.docRef]),
+			...(entry.document?.docRef == null ? [] : [entry.document.docRef]),
+		])),
 	});
 	const foldedDocuments = foldOverlayEntriesIntoCurrentDocuments(currentDocuments, entries);
 	const nextGeneration = params.activeShard.generation + 1;

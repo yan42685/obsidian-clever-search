@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import Dexie from "dexie";
-import { runCoverageLexicalV3StorageGc } from "src/services/search/coverage-lexical-v3/gc";
+import { runCoverageLexicalV3StorageGc, createCoverageLexicalV3GcSweep } from "src/services/search/coverage-lexical-v3/gc";
 import { buildResidentHotBaseArtifacts } from "src/services/search/coverage-lexical-v3/build";
 
 let serial = 0;
@@ -29,7 +29,7 @@ test("old-schema key pages reuse hot bases and eventually remove all stale rows 
   const get=jest.spyOn(tables.residentShardArtifacts,"get").mockImplementation(noRead);
   const view={version:1 as const,shards:[{shardId:descriptor.shardId,generation:1,base}],shardRegistry:[descriptor]};
   let removed=0;
-  for(let i=0;i<7;i++){const r=await runCoverageLexicalV3StorageGc({tables,residentIndexView:view});removed+=r.coldEvidenceRowsRemoved;expect(r.coldEvidenceRowsRemoved+r.compactTempArtifactsRemoved).toBeLessThanOrEqual(256);}
+  for(let i=0;i<20;i++){const r=await runCoverageLexicalV3StorageGc({tables,residentIndexView:view});removed+=r.coldEvidenceRowsRemoved;expect(r.coldEvidenceRowsRemoved+r.compactTempArtifactsRemoved).toBeLessThanOrEqual(256);if(!r.hasMoreWork)break;}
   expect(removed).toBe(1041);expect(get).not.toHaveBeenCalled();
   expect(await tables.lexicalBodyEvidence.toCollection().primaryKeys()).toEqual([current]);
   expect(await tables.lexicalHanBodyEvidence.count()).toBe(1);expect(await tables.lexicalHanDocEvidence.count()).toBe(1);expect(await tables.compactTempArtifacts.count()).toBe(0);
@@ -106,6 +106,22 @@ test("key pagination crosses multiple live pages and still finds later orphans",
  }finally{await db.delete();}
 });
 
+test("a finite sweep resumes after its scan quota across a live prefix larger than 1024 keys",async()=>{
+ const {db,tables}=await fixture();
+ try {
+  await tables.shardRegistry.put(descriptor);
+  await tables.activeOverlayJournal.put({id:"entry",activeShardId:descriptor.shardId,activeShardGeneration:1,sequence:1});
+  const prefix=descriptor.shardId+"@overlay-1-1:overlay:1:";
+  await tables.lexicalBodyEvidence.bulkPut([...Array.from({length:2500},(_,i)=>({id:prefix+(i+1)+":1:0"})),{id:"zzz-orphan:1:1:1:0"}]);
+  const sweep=createCoverageLexicalV3GcSweep();
+  const first=await runCoverageLexicalV3StorageGc({tables,sweep});
+  expect(first.hasMoreWork).toBe(true);expect(first.coldEvidenceRowsRemoved).toBe(0);
+  let done=false;
+  for(let i=0;i<5;i++){const result=await runCoverageLexicalV3StorageGc({tables,sweep});if(!result.hasMoreWork){done=true;break;}}
+  expect(done).toBe(true);expect(await tables.lexicalBodyEvidence.count()).toBe(2500);
+ } finally {await db.delete();}
+});
+
 test("cancelling while enumerating one very large resident document never collects its evidence",async()=>{
  const {db,tables}=await fixture();
  try{
@@ -119,4 +135,29 @@ test("cancelling while enumerating one very large resident document never collec
   await runCoverageLexicalV3StorageGc({tables,residentIndexView:{version:1,shards:[{shardId:descriptor.shardId,generation:1,base}],shardRegistry:[descriptor]}});
   expect(await tables.lexicalBodyEvidence.count()).toBe(1);expect(await tables.compactTempArtifacts.count()).toBe(0);
  }finally{await db.delete();}
+});
+
+test("a bounded pass makes progress in every cold table despite earlier-table debt", async () => {
+ const {db,tables}=await fixture();
+ try {
+  for(const name of ["lexicalBodyEvidence","lexicalHanDocEvidence","lexicalHanBodyEvidence"])
+   await tables[name].bulkPut(Array.from({length:300},(_,i)=>({id:`orphan:1:${i+1}:1${name.includes('Doc')?'':':0'}`})));
+  const result=await runCoverageLexicalV3StorageGc({tables});
+  expect(result.coldEvidenceRowsRemoved).toBeLessThanOrEqual(256);
+  for(const name of ["lexicalBodyEvidence","lexicalHanDocEvidence","lexicalHanBodyEvidence"])
+   expect(await tables[name].count()).toBeLessThan(300);
+ } finally { await db.delete(); }
+});
+
+test("terminal jobs and temp are reclaimed while recoverable durable intents survive", async () => {
+ const {db,tables}=await fixture();
+ try {
+  for(const status of ["aborted","failed","building","ready_to_commit","committed"]) {
+   await tables.compactJobs.put({jobId:status,status,outputShardId:status});
+   await tables.compactTempArtifacts.put({jobId:status});
+  }
+  await runCoverageLexicalV3StorageGc({tables});
+  expect(await tables.compactJobs.toCollection().primaryKeys()).toEqual(["building","committed","ready_to_commit"]);
+  expect(await tables.compactTempArtifacts.toCollection().primaryKeys()).toEqual(["building","committed","ready_to_commit"]);
+ } finally { await db.delete(); }
 });

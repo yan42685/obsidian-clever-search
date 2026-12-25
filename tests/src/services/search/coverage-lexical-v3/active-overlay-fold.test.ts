@@ -241,7 +241,7 @@ describe("coverage lexical v3 active overlay fold", () => {
 		expect(foldedShard?.base.docTable.docCount).toBe(0);
 	});
 
-	test("fold replaces a superseded current active document instead of carrying both generations", async () => {
+	test("fold replaces a superseded document after its historical text has been pruned", async () => {
 		const active = activeDescriptor();
 		const stores = createMemoryCoverageLexicalV3ProductionStores({ registry: [active] });
 		const artifacts = createDexieCoverageLexicalV3ResidentShardArtifactStore(
@@ -283,7 +283,7 @@ describe("coverage lexical v3 active overlay fold", () => {
 			residentShardArtifactStore: artifacts,
 			overlayJournalStore: overlayStore,
 			activeShard: activeAfterBase,
-			indexedSnapshotReader: indexedSnapshotReader([baseDoc]),
+			indexedSnapshotReader: indexedSnapshotReader([]),
 			sealSourceBytes: 1024 * 1024,
 			now: 3,
 		});
@@ -397,6 +397,11 @@ describe("coverage lexical v3 active overlay fold", () => {
 				activeShardGeneration: 1,
 			}),
 		).toHaveLength(1);
+		const { runCoverageLexicalV3Maintenance } = await import("src/services/search/coverage-lexical-v3/maintenance");
+		await expect(runCoverageLexicalV3Maintenance({
+			stores, residentShardArtifactStore: artifacts, overlayJournalStore: overlayStore,
+			indexedSnapshotReader: indexedSnapshotReader([]), overlayFoldEntryThreshold: 1,
+		})).rejects.toThrow("Missing indexed text snapshots");
 	});
 });
 

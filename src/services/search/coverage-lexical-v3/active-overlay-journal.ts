@@ -18,6 +18,9 @@ import type {
 import type { ShardInvalidationEntry } from "./invalidation";
 import type { ResidentShard } from "./layout/types";
 import type { V3DocumentTokenizer } from "./query";
+import { buildCompactArtifacts, type CompactBuildOptions } from "./compact/build-client";
+import { buildDefaultShardDescriptor } from "./shards";
+import { measureDocumentContentBytes } from "./append-planner";
 
 export type ActiveOverlayJournalOperation = "append" | "delete";
 
@@ -300,6 +303,7 @@ export function buildOverlayResidentArtifacts(params: {
 	activeShardGeneration: number;
 	entries: readonly ActiveOverlayJournalEntry[];
 	tokenizeDocumentText?: V3DocumentTokenizer;
+	buildOptions?: CompactBuildOptions;
 }): ActiveOverlayResidentArtifacts {
 	const documents = materializeOverlayDocuments(params.entries);
 	if (documents.length === 0) {
@@ -314,6 +318,14 @@ export function buildOverlayResidentArtifacts(params: {
 	return assembleOverlayResidentArtifacts(params, artifacts);
 }
 
+/** Keep ordinary edits on the cooperative main-thread path; move only overlays
+ * whose final materialized shape can create a long synchronous preparation task. */
+export const OVERLAY_WORKER_ROUTE_THRESHOLDS = {
+	maxDocumentBytes: 256 * 1024,
+	maxTotalBytes: 512 * 1024,
+	maxDocumentCount: 256,
+} as const;
+
 /** Keep journal materialization and evidence remapping identical to the synchronous path. */
 export async function buildOverlayResidentArtifactsCooperatively(
 	params: Parameters<typeof buildOverlayResidentArtifacts>[0],
@@ -321,8 +333,39 @@ export async function buildOverlayResidentArtifactsCooperatively(
 ): Promise<ActiveOverlayResidentArtifacts> {
 	const documents = materializeOverlayDocuments(params.entries);
 	if (documents.length === 0) return { shard: null, bodyEvidenceRows: [], hanDocEvidenceRows: [], hanBodyEvidenceRows: [] };
-	const artifacts = await buildResidentHotBaseArtifactsCooperatively(documents, params.tokenizeDocumentText, isCancelled);
+	if (isCancelled()) throw new Error("Lexical build cancelled");
+	// Reuse the production build worker and tokenizer; a single prepare/tokenize call
+	// cannot yield internally. No storage session: journal publication remains owned by the caller.
+	const buildOptions = params.buildOptions;
+	const workerRoute = buildOptions?.routeByOverlaySize !== true ||
+		shouldRouteOverlayToWorker(documents);
+	const workerConfig = workerRoute ? buildOptions?.config : undefined;
+	const artifacts = workerConfig == null
+		? await buildResidentHotBaseArtifactsCooperatively(documents, params.tokenizeDocumentText, isCancelled)
+		: await buildCompactArtifacts(documents, buildDefaultShardDescriptor({
+			shardId: buildOverlayColdEvidenceShardId(params), generation: params.activeShardGeneration,
+		}), params.tokenizeDocumentText, { config: workerConfig,
+			jiebaBinary: buildOptions?.jiebaBinary, signal: buildOptions?.signal,
+			factory: buildOptions?.factory, timeoutMs: buildOptions?.timeoutMs });
+	if (isCancelled()) throw new Error("Lexical build cancelled");
 	return assembleOverlayResidentArtifacts(params, artifacts);
+}
+
+function shouldRouteOverlayToWorker(documents: readonly IndexedDocument[]): boolean {
+	if (documents.length > OVERLAY_WORKER_ROUTE_THRESHOLDS.maxDocumentCount) return true;
+	let totalBytes = 0;
+	for (const document of documents) {
+		// `size` is already the source byte count when available. Avoid re-encoding
+		//正文 just to choose a route; content.length is a conservative UTF-16 bound.
+		const bytes = Math.max(
+			document.size ?? 0,
+			document.content == null ? 0 : measureDocumentContentBytes(document),
+		);
+		if (bytes > OVERLAY_WORKER_ROUTE_THRESHOLDS.maxDocumentBytes) return true;
+		totalBytes += bytes;
+		if (totalBytes > OVERLAY_WORKER_ROUTE_THRESHOLDS.maxTotalBytes) return true;
+	}
+	return false;
 }
 
 function assembleOverlayResidentArtifacts(

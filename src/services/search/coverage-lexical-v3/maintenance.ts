@@ -11,7 +11,6 @@ import {
 	type ActiveShardIndexedSnapshotReader,
 } from "./active-document-source";
 import {
-	isMissingActiveDocumentSourceError,
 	planActiveOverlayFold,
 	runActiveOverlayFoldMaintenanceJob,
 } from "./active-overlay-fold";
@@ -75,6 +74,7 @@ export async function runCoverageLexicalV3Maintenance(params: {
 	tokenizeDocumentText?: V3DocumentTokenizer;
 	compactBuildOptions?: CompactBuildOptions;
 	now?: number;
+	deferCommittedGc?: boolean;
 	overlayFoldEntryThreshold?: number;
 	overlayFoldSourceBytesThreshold?: number;
 }): Promise<CoverageLexicalV3MaintenanceResult> {
@@ -99,6 +99,7 @@ export async function runCoverageLexicalV3Maintenance(params: {
 			overlayJournalStore: params.overlayJournalStore,
 			coldEvidencePublisher: params.coldEvidencePublisher,
 			now,
+			deferCommittedGc: params.deferCommittedGc,
 		});
 		compactMs += Math.max(0, Date.now() - compactHealStartedAt);
 		compactJobsHealed += results.filter(
@@ -134,11 +135,6 @@ export async function runCoverageLexicalV3Maintenance(params: {
 				compactTempArtifactStore: params.compactTempArtifactStore,
 				compactBuildOptions: params.compactBuildOptions,
 				now,
-			}).catch((error) => {
-				if (isMissingActiveDocumentSourceError(error)) {
-					return null;
-				}
-				throw error;
 			});
 			foldMs += Math.max(0, Date.now() - foldStartedAt);
 			stateChanged ||= result != null;

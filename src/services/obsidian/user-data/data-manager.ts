@@ -2259,6 +2259,7 @@ export class DataManager {
     }
     try {
       await database.deletePendingDocOperations(ids);
+      this.lexicalEngine.notifyRecoveryReferencesReleased();
     } catch (error) {
       logger.warn("failed to delete pending lexical doc operations:", error);
     }
@@ -2280,6 +2281,7 @@ export class DataManager {
     }
     try {
       await database.deleteLexicalMutationJournalEntries(ids);
+      this.lexicalEngine.notifyRecoveryReferencesReleased();
     } catch (error) {
       logger.warn("failed to delete lexical mutation journal entries:", error);
     }
@@ -2296,6 +2298,7 @@ export class DataManager {
     }
     try {
       await database.clearPendingDocOperations("lexical");
+      this.lexicalEngine.notifyRecoveryReferencesReleased();
     } catch (error) {
       logger.warn("failed to clear pending lexical doc operations:", error);
     }
@@ -2312,6 +2315,7 @@ export class DataManager {
     }
     try {
       await database.clearLexicalMutationJournalEntries("lexical");
+      this.lexicalEngine.notifyRecoveryReferencesReleased();
     } catch (error) {
       logger.warn("failed to clear lexical mutation journal entries:", error);
     }

@@ -1682,3 +1682,17 @@ Worker 三轮仍出现一次451.1ms迟到，已定位到 Fold 完成后的既有
 前置 P0/P1 16条已验证路径已本地提交 9189686d，与上轮候选在 Git 换行规范化后一致。本轮GC复用当前不可变热视图定位合法doc/block冷证据，resident/temp/三冷表按既有主键分页，不新增schema；每页最多256键，页间让出，原256删除预算耗尽后停止后续表。缺失热视图只读已root的单个resident；老Dexie库无需升级。保留原读者lease守卫及维护串行边界，取消/卸载代际检查、失败可重试，pending ready/building输出暂存保护，终态残留正常回收。
 
 3600篇64条和4MiB两触发、前后各三轮串行12场均真实GC，完整冷热排名与全编码冷行核对通过。最终GC中位数1474.9→344.0ms、1739.3→303.9ms；最坏公共查询中位数1617.3→576.2ms、1853.7→558.7ms。首轮自然优化后有一场因旧lease跳过GC，保留为探索而不计收益；最终严格对照只在tmp reload边界排空旧读者并单列gate等待，正式调度未改。最终110 suites/832 tests、双类型、production、16类Edge恢复/故障及三轮旧读者均通过；包体1,099,397 B，相对固定基线+75,064 B。约两秒查询主要为原GC边界读视图等待（自然最慢2064.9ms中1985.1ms），剩余数百ms native响应/调度需与纯读盘区分。编辑排队仍约14秒，tmp准入优先仅帮助维护开始前早到事件，未解决中晚到达或证明整体吞吐提高；原始数据与方法见tmp/gc-latency-20261225/REPORT.md。P2/P3、搜索策略、阈值和B/C均未实施。
+
+### 2026-12-25 极端编辑、批量冷写与 journal 恢复响应性（实施与隔离验证完成，未提交部署）
+
+在正式基线57ae9a03上，Overlay编辑、snapshot恢复及完整运行时reload复用现有Compact/D Worker与共享分词/构建源码，避免单文档prepare不可中断时只在外层yield。没有新增Worker类型、独立源码或新调度架构。无Worker或失败时保留cooperative回退；取消在构建前后校验，冷证据完成后仍按原journal/registry与不可变热视图顺序发布，原schema和长期日志协议未变。
+
+三类FileSnapshotStore冷证据发布按128行编码、独立bulkPut事务并以setTimeout真实让出，最后一批也让出；半写命名空间在journal/registry发布前不可读。Compact/Fold主线程回退在finalize/remap及caller整包temp写之间让出任务，避免同步阶段叠加。未改维护触发阈值、搜索策略、文档大小准入或召回内容，P2/P3与方案B/C均未实施。
+
+相同合成语料的headless Edge真实Worker/IDB串行三轮对照中，1MiB/4MiB长行和多段、2048文件三批及完整页128journal恢复的候选均未出现timer>400ms；详细逐轮timer/LongTask/frame/外部输入、总耗时、新词、冷热排名和版本见tmp/responsiveness-fix-20261225/REPORT.md。正常/不可用/构造失败/异步崩溃Fold和Compact均通过；16类恢复故障及三轮旧读者跨发布、排队改名删除和GC回归通过。最终110套件/835测试、build/test双类型、隔离production构建通过。生产源码6文件增62行删22行（净40），main.js为1100104B，本次+707B，相对1024333B固定预算累计+75771B；内嵌既有Worker唯一且源码hash不变。
+
+响应性改善不等于总编辑延迟改善：2KiB普通编辑33–44ms变382–441ms，64KiB多段92–116ms变422–768ms，逐次启动Worker带来显著固定成本；大篇和恢复总耗时也有增加，批量总耗时有波动。原串行排队、失败回退的单个巨篇同步prepare，以及旧格式整包temp/resident的native clone仍是风险，不保证任意语料/机器都小于400ms。本次未做Obsidian/CodeMirror宿主集成测试，未启动Obsidian，未改根main.js、真实笔记、索引或配置。
+
+### 2026-12-25 Overlay 主线程/Worker 分流（工作树，待正式基准）
+
+已在既有 cooperative/Compact Worker 接口上加入按最终物化 Overlay 形状的生产路由：单篇超过256KiB、累计超过512KiB或有效文档数超过256时使用既有 Worker，小 Overlay 保持主线程 cooperative 路径；配置缺失、构造失败与取消继续沿安全回退和代际协议。阈值只读取已有 `size`/正文长度，不重复编码正文，也不改变 seal/fold、schema、召回或发布顺序。稳定测试覆盖小编辑主线程、大篇 Worker、Worker 失败回退及产物等价；真实 Edge/IDB 分流对照与最终证据待本轮隔离基准完成。

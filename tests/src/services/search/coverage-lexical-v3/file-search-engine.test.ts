@@ -53,6 +53,32 @@ const { Tokenizer } = jest.requireMock("src/services/search/tokenizer") as {
 
 const UNUSED_LEGACY_EVIDENCE_PAYLOAD = {} as never;
 
+test.each([false,true])("production post-snapshot GC automatically drains debt after idle (old lease: %s)", async heldReader => {
+ const engine:any=new CoverageLexicalV3FileSearchEngine();
+ const table=(key="id")=>{
+  const rows=new Map();return {rows,toArray:async()=>[...rows.values()],count:async()=>rows.size,delete:async id=>{rows.delete(id);},put:async row=>{rows.set(row[key],row);}};
+ };
+ const tables:any=Object.fromEntries(["residentShardArtifacts","snapshotManifests","shardRegistry","activeOverlayJournal","invalidations","compactJobs","compactTempArtifacts","lexicalBodyEvidence","lexicalHanDocEvidence","lexicalHanBodyEvidence"].map(key=>[key,table(key==="compactJobs"||key==="compactTempArtifacts"?"jobId":key==="snapshotManifests"?"snapshotId":key==="shardRegistry"?"shardId":"id")]));
+ for(const name of ["lexicalBodyEvidence","lexicalHanDocEvidence","lexicalHanBodyEvidence"])
+  for(let i=0;i<600;i++)await tables[name].put({id:`orphan:1:${i}:1:0`});
+ await tables.compactJobs.put({jobId:"settled",status:"committed",inputShardIds:[],outputShardId:"output",kind:"adjacent_small_shard_merge",createdAt:1,updatedAt:1});
+ await tables.compactTempArtifacts.put({jobId:"settled",shard:{large:"payload"}});
+ const stores={productionStores:createMemoryCoverageLexicalV3ProductionStores(),artifactStore:createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable(row=>row.id)),overlayJournalStore:new MemoryActiveOverlayJournalStore(),storageGcTables:tables,
+  compactJobStore:{loadJobs:()=>tables.compactJobs.toArray(),removeJob:id=>tables.compactJobs.delete(id),saveJob:row=>tables.compactJobs.put(row)},
+  compactTempArtifactStore:{removeTempArtifact:id=>tables.compactTempArtifacts.delete(id),loadTempArtifact:()=>{throw Error("settled temp must not be reloaded")},saveTempArtifact:async()=>{}}};
+ engine.getFileSnapshotStore=()=>({});
+ engine.activeSearchReaders=heldReader?1:0;
+ try {
+  await engine.runPostSnapshotMaintenance(stores);
+  if(heldReader) {await new Promise(r=>setTimeout(r,70));expect(tables.lexicalHanBodyEvidence.rows.size).toBe(600);expect(tables.compactJobs.rows.size).toBe(1);expect(tables.compactTempArtifacts.rows.size).toBe(1);engine.releaseSearchReader();}
+  const end=Date.now()+4000;
+  while(engine.gcSweep!=null&&Date.now()<end)await new Promise(r=>setTimeout(r,25));
+  expect(engine.gcSweep).toBeNull();
+  for(const name of ["lexicalBodyEvidence","lexicalHanDocEvidence","lexicalHanBodyEvidence"])expect(tables[name].rows.size).toBe(0);
+  expect(tables.compactJobs.rows.size).toBe(0);expect(tables.compactTempArtifacts.rows.size).toBe(0);
+ } finally {engine.cancelPendingMaintenance();}
+});
+
 class FakeArtifactTable {
 	rows = new Map<string, unknown>();
 

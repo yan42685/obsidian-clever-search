@@ -131,6 +131,8 @@ export async function runCompactMaintenanceHeal(params: {
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	overlayJournalStore?: ActiveOverlayJournalStore;
 	now?: number;
+	/** The production host collects committed inputs only after old readers release. */
+	deferCommittedGc?: boolean;
 }): Promise<readonly CompactMaintenanceExecutorResult[]> {
 	const jobs = await params.jobStore.loadJobs();
 	const registry = await params.stores.shardRegistry.loadRegistry();
@@ -171,6 +173,7 @@ export async function runCompactMaintenanceHeal(params: {
 				jobId: job.jobId,
 			});
 		} else if (action.type === "resume_gc") {
+			if (params.deferCommittedGc) continue;
 			await runCompactGc({ ...params, job });
 			results.push({ action: "gc", jobId: job.jobId });
 		} else {

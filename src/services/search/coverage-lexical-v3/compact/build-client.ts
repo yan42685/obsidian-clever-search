@@ -24,6 +24,8 @@ export type CompactBuiltArtifacts = ResidentHotBaseArtifacts & {
 	workerPersistence?: CompactWorkerPersistence;
 };
 export type CompactBuildOptions = Readonly<{
+	/** Production overlay callers use this to keep small edits on main thread. */
+	routeByOverlaySize?: boolean;
 	config?: TokenizerConfig;
 	storage?: Omit<CompactWorkerStorage, "jobId" | "createdAt">;
 	jobId?: string;
@@ -66,7 +68,13 @@ export async function buildCompactArtifacts(
 		cancelled,
 	);
 	if (cancelled()) throw new Error("Compact cancelled");
-	return { ...artifacts, ...buildShardColdEvidenceRows(artifacts, descriptor) };
+	await yieldToSearch();
+	const result = { ...artifacts, ...buildShardColdEvidenceRows(artifacts, descriptor) };
+	// A fallback's final metrics/remapping must not share a task with the
+	// caller's large durable temp structured clone.
+	await yieldToSearch();
+	if (cancelled()) throw new Error("Compact cancelled");
+	return result;
 }
 
 async function runWorker(

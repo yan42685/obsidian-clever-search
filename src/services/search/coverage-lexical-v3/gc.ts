@@ -1,10 +1,12 @@
 import type {
+	Database,
 	CoverageLexicalV3CompactJobManifestRow,
 	CoverageLexicalV3CompactTempArtifactRow,
 	LexicalBodyEvidenceRow,
 	LexicalHanBodyEvidenceRow,
 	LexicalHanDocEvidenceRow,
 } from "src/services/database/database";
+import { collectDeletedDocumentHistory, type DocumentGcCursor } from "./document-gc";
 import type { ResidentBase, ResidentIndexView } from "./layout/types";
 import { yieldToSearch } from "./yield-to-search";
 import type { ActiveOverlayJournalRow } from "./active-overlay-journal";
@@ -29,6 +31,7 @@ type GcKeyPage = Readonly<{
 type GcTable<Row extends Record<string, unknown>, Key extends string> = Readonly<{
 	toArray: () => Promise<Row[]>;
 	get?: (key: Key) => Promise<Row | undefined>;
+	count?: () => Promise<number>;
 	orderBy?: (index: string) => GcKeyPage;
 	where?: (index: string) => Readonly<{ above: (key: string) => GcKeyPage }>;
 	delete: (key: Key) => Promise<unknown>;
@@ -56,7 +59,16 @@ export type CoverageLexicalV3StorageGcResult = Readonly<{
 	compactTempArtifactsRemoved: number;
 	coldEvidenceRowsRemoved: number;
 	deleteBudgetExhausted: boolean;
+	hasMoreWork: boolean;
+	terminalJobsRemoved: number;
+	documentHistoryRowsRemoved: number;
 }>;
+
+/** One finite sweep. The host discards it when publication changes its roots. */
+export function createCoverageLexicalV3GcSweep() {
+	return { cursors: new Map<object, string>(), completed: new Set<object>(), documents: {} as DocumentGcCursor };
+}
+const partialKeyScans = new WeakMap<object, string>();
 
 export async function runCoverageLexicalV3StorageGc(params: {
 	tables: CoverageLexicalV3StorageGcTables;
@@ -64,10 +76,23 @@ export async function runCoverageLexicalV3StorageGc(params: {
 	/** The already loaded immutable view; old databases need no metadata migration. */
 	residentIndexView?: ResidentIndexView | null;
 	isCurrent?: () => boolean;
+	sweep?: ReturnType<typeof createCoverageLexicalV3GcSweep>;
+	database?: Database;
 }): Promise<CoverageLexicalV3StorageGcResult> {
 	const startedAt = Date.now();
 	const maxRowsToDelete = params.maxRowsToDelete ?? 256;
 	let remainingDeletes = Math.max(0, maxRowsToDelete);
+	let hasMoreWork = false;
+	const collectableTables = [params.tables.residentShardArtifacts, params.tables.snapshotManifests,
+		params.tables.activeOverlayJournal, params.tables.invalidations, params.tables.compactTempArtifacts,
+		params.tables.compactJobs, params.tables.lexicalBodyEvidence,
+		params.tables.lexicalHanDocEvidence, params.tables.lexicalHanBodyEvidence].filter(Boolean);
+	const occupied = await Promise.all(collectableTables.map(async table =>
+		!params.sweep?.completed.has(table!) && (table!.count == null || await table!.count() > 0)));
+	if (params.database != null && !params.sweep?.documents.complete) occupied.push(true);
+	// Reserve a share for each table, including the later Han tables. A lone busy
+	// table can still use the whole budget; the budget itself does not increase.
+	const tableBudget = Math.max(1, Math.floor(maxRowsToDelete / Math.max(1, occupied.filter(Boolean).length)));
 	const deleteIfBudgetAllows = async <Row extends Record<string, unknown>>(
 		rows: readonly Row[],
 		table: GcTable<Row, string>,
@@ -75,7 +100,8 @@ export async function runCoverageLexicalV3StorageGc(params: {
 	): Promise<number> => {
 		let deleted = 0;
 		for (const row of rows) {
-			if (remainingDeletes <= 0 || params.isCurrent?.() === false) {
+			if (remainingDeletes <= 0 || deleted >= tableBudget || params.isCurrent?.() === false) {
+				hasMoreWork ||= params.isCurrent?.() !== false;
 				break;
 			}
 			await table.delete(keyOf(row));
@@ -162,11 +188,17 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		...readableShardKeys,
 		...overlayShardKeys,
 	]);
+	const rootedDocRefs = new Set<number>();
+	for (const entry of keptOverlayRows) {
+		if (entry.document?.docRef != null) rootedDocRefs.add(entry.document.docRef);
+		if (entry.previousVersion != null) rootedDocRefs.add(entry.previousVersion.docRef);
+	}
 	const rootedResidentColdEvidenceRowIds = await collectRootedResidentColdEvidenceRowIds({
 		descriptors: [...readableRegistry, ...readableManifestShards],
 		table: params.tables.residentShardArtifacts,
 		view: params.residentIndexView,
 		isCurrent: params.isCurrent,
+		rootedDocRefs,
 	});
 	const rootedInvalidationShardKeys = new Set([
 		...readableShardKeys,
@@ -218,6 +250,12 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		row => liveCompactJobIds.has(row.jobId),
 		row => row.jobId,
 	);
+	// failed/aborted are durable terminal states: neither is a retry intent.
+	// Delete temp first; interruption at either delete only leaves reclaimable residue.
+	const terminalJobsRemoved = await deleteIfBudgetAllows(
+		compactJobs.filter(job => job.status === "aborted" || job.status === "failed"),
+		params.tables.compactJobs, job => job.jobId,
+	);
 	let coldEvidenceRowsRemoved = 0;
 	for (const [table, suffixParts] of [
 		[params.tables.lexicalBodyEvidence, 4],
@@ -241,34 +279,64 @@ export async function runCoverageLexicalV3StorageGc(params: {
 			}, keep, row => row.id,
 		);
 	}
+	let documentHistoryRowsRemoved = 0;
+	if (params.database != null && pendingOutputShardIds.size === 0 && remainingDeletes > 0 && params.isCurrent?.() !== false) {
+		const history = await collectDeletedDocumentHistory({ database: params.database, rootedDocRefs,
+			cursor: params.sweep?.documents ?? {}, maxRowsToDelete: remainingDeletes, isCurrent: params.isCurrent });
+		documentHistoryRowsRemoved = history.rowsRemoved;
+		remainingDeletes -= history.rowsRemoved;
+		hasMoreWork ||= history.hasMoreWork;
+	} else if (params.database != null && pendingOutputShardIds.size === 0 && params.isCurrent?.() !== false) {
+		hasMoreWork = true;
+	}
 
 	async function scanAndDelete<Row extends Record<string, unknown>>(
 		table: GcTable<Row, string>, keepKey: (key: string) => boolean,
 		keepRow: (row: Row) => boolean, keyOf: (row: Row) => string,
 	): Promise<number> {
-		if (remainingDeletes <= 0 || params.isCurrent?.() === false) return 0;
+		if (params.sweep?.completed.has(table)) return 0;
+		if (remainingDeletes <= 0 || params.isCurrent?.() === false) {
+			hasMoreWork ||= params.isCurrent?.() !== false;
+			return 0;
+		}
 		if (table.orderBy == null || table.where == null) {
 			// Compatibility for non-Dexie adapters. Production and old Dexie schemas
 			// both support primary-key pages, with no value deserialization.
 			return deleteIfBudgetAllows((await table.toArray()).filter(row => !keepRow(row)), table, keyOf);
 		}
-		let after: string | undefined;
+		let after = params.sweep == null ? partialKeyScans.get(table) : params.sweep.cursors.get(table);
 		let deleted = 0;
-		while (remainingDeletes > 0 && params.isCurrent?.() !== false) {
+		let scanned = 0;
+		let complete = false;
+		while (remainingDeletes > 0 && deleted < tableBudget && scanned < 1024 && params.isCurrent?.() !== false) {
 			await yieldToSearch();
 			if (params.isCurrent?.() === false) break;
 			const page = after == null ? table.orderBy(":id") : table.where(":id").above(after);
 			const keys = await page.limit(256).primaryKeys();
-			if (keys.length === 0 || params.isCurrent?.() === false) break;
+			if (params.isCurrent?.() === false) break;
+			if (keys.length === 0) { complete = true; break; }
 			for (const key of keys) {
-				if (remainingDeletes <= 0 || params.isCurrent?.() === false) break;
-				if (keepKey(key)) continue;
-				await table.delete(key);
-				remainingDeletes -= 1;
-				deleted += 1;
+				if (remainingDeletes <= 0 || deleted >= tableBudget || params.isCurrent?.() === false) break;
+				if (!keepKey(key)) {
+					await table.delete(key);
+					remainingDeletes -= 1;
+					deleted += 1;
+				}
+				after = key;
+				scanned += 1;
 			}
-			after = keys[keys.length - 1];
-			if (keys.length < 256) break;
+			if (after === keys[keys.length - 1] && keys.length < 256) { complete = true; break; }
+		}
+		if (complete) {
+			partialKeyScans.delete(table);
+			params.sweep?.cursors.delete(table);
+			params.sweep?.completed.add(table);
+		} else if (params.isCurrent?.() !== false) {
+			hasMoreWork = true;
+			if (after != null) {
+				partialKeyScans.set(table, after);
+				params.sweep?.cursors.set(table, after);
+			}
 		}
 		return deleted;
 	}
@@ -281,6 +349,9 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		compactTempArtifactsRemoved,
 		coldEvidenceRowsRemoved,
 		deleteBudgetExhausted: remainingDeletes <= 0,
+		hasMoreWork,
+		terminalJobsRemoved,
+		documentHistoryRowsRemoved,
 	};
 }
 
@@ -305,6 +376,7 @@ async function collectRootedResidentColdEvidenceRowIds(params: {
 	table: GcTable<CoverageLexicalV3ResidentShardArtifactRow, string>;
 	view?: ResidentIndexView | null;
 	isCurrent?: () => boolean;
+	rootedDocRefs?: Set<number>;
 }): Promise<ReadonlySet<string>> {
 	const ids = new Set<string>();
 	const bases = new Map<string, ResidentBase>();
@@ -343,6 +415,7 @@ async function collectRootedResidentColdEvidenceRowIds(params: {
 			if (!Number.isFinite(docRef) || docRef <= 0) {
 				continue;
 			}
+			params.rootedDocRefs?.add(docRef);
 			const generation = docTable.generationByDocId[docId] ?? 0;
 			ids.add(
 				buildLexicalDocEvidenceRowId({

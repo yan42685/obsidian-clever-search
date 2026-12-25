@@ -44,7 +44,6 @@ import {
 } from "./artifact-loader";
 import { bootstrapCoverageLexicalV3Engine } from "./bootstrap";
 import {
-	buildOverlayResidentArtifacts,
 	buildOverlayResidentArtifactsCooperatively,
 	createAtomicDexieActiveOverlayJournalStore,
 	type ActiveOverlayJournalStore,
@@ -61,12 +60,14 @@ import {
 	DexieCompactJobManifestStore,
 	DexieCompactTempArtifactStore,
 	runCompactMaintenanceHeal,
+	runCompactGc,
 	type CompactJobManifestStore,
 	type CompactTempArtifactStore,
 } from "./compact";
 import {
 	runCoverageLexicalV3StorageGc,
 	type CoverageLexicalV3StorageGcResult,
+	createCoverageLexicalV3GcSweep,
 	type CoverageLexicalV3StorageGcTables,
 } from "./gc";
 import {
@@ -184,6 +185,7 @@ type CoverageLexicalV3PersistentStores = Readonly<{
 	compactTempArtifactStore?: CompactTempArtifactStore;
 	workerStorage?: import("./compact/build-client").CompactBuildOptions["storage"];
 	storageGcTables?: CoverageLexicalV3StorageGcTables;
+	documentGcDatabase?: Database;
 }>;
 
 export type CoverageLexicalV3LastRebuildStats = Readonly<{
@@ -338,6 +340,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private maintenanceReadEngine: CoverageLexicalV3Engine | null = null;
 	private overlayReadEngine: CoverageLexicalV3Engine | null = null;
 	private activeSearchReaders = 0;
+	private gcTimer: ReturnType<typeof setTimeout> | null = null;
+	private gcSweep: { stores: CoverageLexicalV3PersistentStores; sweep: ReturnType<typeof createCoverageLexicalV3GcSweep>; recover?: boolean; cleanupCommitted?: boolean } | null = null;
 	private readonly outerSetting = getInstance(OuterSetting);
 	private readonly documentViewsByPath = new Map<string, IndexedDocumentView>();
 	private readonly pendingDocumentContentsByPath = new Map<string, PendingDocumentContent>();
@@ -373,11 +377,13 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	cancelPendingMaintenance(): void {
+		this.cancelStorageGc();
 		this.maintenanceCancelled = true;
 		this.compactAbort?.abort();
 	}
 
 	clearIndex(): void {
+		this.cancelStorageGc();
 		this.compactAbort?.abort();
 		this.maintenanceReadEngine = null;
 		this.overlayReadEngine = null;
@@ -463,7 +469,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			const searchEngine = await this.getSearchReadView();
 			return await this.searchFilesInView(request, searchEngine);
 		}
-		finally { this.activeSearchReaders -= 1; }
+		finally { this.releaseSearchReader(); }
 	}
 
 	private async searchFilesInView(request: FileSearchRequest, searchEngine: CoverageLexicalV3Engine): Promise<MatchedFile[]> {
@@ -648,7 +654,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			const searchEngine = await this.getSearchReadView();
 			return await this.getDirectSubItemsInView(queryText, path, maxSubItemResults, searchEngine);
 		}
-		finally { this.activeSearchReaders -= 1; }
+		finally { this.releaseSearchReader(); }
 	}
 
 	private async getDirectSubItemsInView(queryText: string, path: string, maxSubItemResults: number, searchEngine: CoverageLexicalV3Engine): Promise<FileSubItem[] | null> {
@@ -887,10 +893,15 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	async restorePersistedFileIndex(): Promise<boolean> {
 		await this.awaitPendingOverlayRecovery();
 		const persistentStores = this.getPersistentStores();
-		return (
-			(await this.reloadRuntimeFromPersistentStores(persistentStores)) &&
-			this.documentViewsByPath.size > 0
-		);
+		const loaded = await this.reloadRuntimeFromPersistentStores(persistentStores);
+		if (loaded && persistentStores.storageGcTables != null && !this.maintenanceCancelled) {
+			// Defer expensive healing until startup returns. An edit arriving first
+			// still has to recover durable intent before choosing its generation.
+			this.maintenanceRecoveryRequired = true;
+			this.gcSweep = { stores: persistentStores, sweep: createCoverageLexicalV3GcSweep(), recover: true };
+			this.scheduleStorageGc();
+		}
+		return loaded && this.documentViewsByPath.size > 0;
 	}
 
 	private async reloadRuntimeFromPersistentStores(
@@ -909,6 +920,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			snapshotStore: persistentStores.snapshotStore,
 			overlayJournalStore: persistentStores.overlayJournalStore,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
+			overlayBuildOptions: this.getOverlayBuildOptions(),
 		});
 		if (!result.loaded || isCancelled()) {
 			return false;
@@ -1026,13 +1038,81 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		});
 	}
 
-	private async runSerializedOverlayTask<T>(task: () => Promise<T>): Promise<T> {
+	private async runSerializedOverlayTask<T>(task: () => Promise<T>, gcTask = false): Promise<T> {
+		if (!gcTask) this.cancelStorageGc();
 		const operation = this.pendingOverlayRecovery.catch(() => undefined).then(task);
 		this.pendingOverlayRecovery = operation.then(
 			() => undefined,
 			() => undefined,
 		);
 		return await operation;
+	}
+
+	private cancelStorageGc(): void {
+		if (this.gcTimer != null) clearTimeout(this.gcTimer);
+		this.gcTimer = null;
+		this.gcSweep = null;
+	}
+
+	notifyRecoveryReferencesReleased(): void {
+		if (this.maintenanceCancelled) return;
+		const stores = this.getPersistentStores();
+		if (stores.storageGcTables == null) return;
+		this.cancelStorageGc();
+		this.gcSweep = { stores, sweep: createCoverageLexicalV3GcSweep(), cleanupCommitted: !this.maintenanceRecoveryRequired && stores.compactJobStore != null && stores.compactTempArtifactStore != null };
+		this.scheduleStorageGc();
+	}
+
+	private releaseSearchReader(): void {
+		this.activeSearchReaders -= 1;
+		if (this.activeSearchReaders === 0) this.scheduleStorageGc();
+	}
+
+	private scheduleStorageGc(): void {
+		if (this.gcSweep == null || this.gcTimer != null || this.activeSearchReaders > 0 || this.maintenanceCancelled) return;
+		const pending = this.gcSweep;
+		this.gcTimer = setTimeout(() => {
+			this.gcTimer = null;
+			void this.runSerializedOverlayTask(async () => {
+				if (this.gcSweep !== pending || this.activeSearchReaders > 0) return;
+				if (pending.recover) {
+					await this.runPostSnapshotMaintenance(pending.stores);
+					return;
+				}
+				await this.runStorageGcBatch(pending);
+			}, true).catch(error => {
+				// No autonomous retry loop on a failed transaction. A later lifecycle
+				// checkpoint starts a fresh sweep; durable roots remain untouched.
+				if (this.gcSweep === pending) this.cancelStorageGc();
+				console.error("Coverage lexical storage GC failed", error);
+			});
+		}, 25);
+	}
+
+	private async runStorageGcBatch(pending: NonNullable<CoverageLexicalV3FileSearchEngine["gcSweep"]>): Promise<CoverageLexicalV3StorageGcResult | null> {
+		const generation = this.overlayRecoveryGeneration;
+		if (this.gcSweep !== pending || this.activeSearchReaders > 0 || this.maintenanceCancelled) return null;
+		if (pending.cleanupCommitted && !this.maintenanceRecoveryRequired && pending.stores.compactJobStore != null && pending.stores.compactTempArtifactStore != null) {
+			const jobs = (await pending.stores.compactJobStore.loadJobs()).filter(job => job.status === "committed");
+			if (this.gcSweep !== pending || this.activeSearchReaders > 0 || generation !== this.overlayRecoveryGeneration) return null;
+			// One settled intent per callback. Never reload its large temp payload,
+			// and retain the intent until existing idempotent cleanup finishes.
+			if (jobs[0] != null) await runCompactGc({ stores: pending.stores.productionStores,
+				residentShardArtifactStore: pending.stores.artifactStore, jobStore: pending.stores.compactJobStore,
+				tempArtifactStore: pending.stores.compactTempArtifactStore, job: jobs[0] });
+			pending.cleanupCommitted = jobs.length > 1;
+		}
+		const result = await runCoverageLexicalV3StorageGc({
+			tables: pending.stores.storageGcTables!, sweep: pending.sweep,
+			database: pending.stores.documentGcDatabase,
+			residentIndexView: this.engine.getResidentIndexView(), maxRowsToDelete: 256,
+			isCurrent: () => this.gcSweep === pending && !this.maintenanceCancelled && generation === this.overlayRecoveryGeneration,
+		});
+		if (this.gcSweep === pending) {
+			if (result.hasMoreWork || pending.cleanupCommitted) this.scheduleStorageGc();
+			else this.gcSweep = null;
+		}
+		return result;
 	}
 
 	private async applyOverlayRecoveryChangesInternal(
@@ -1118,6 +1198,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 				activeShardGeneration: activeShard.generation,
 				entries: [...existingEntries, ...writePlan.entries],
 				tokenizeDocumentText: (text) => this.getDocumentTerms(text),
+				buildOptions: this.getOverlayBuildOptions(),
 			}, () => recoveryGeneration !== this.overlayRecoveryGeneration);
 		} catch (error) {
 			if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
@@ -1175,6 +1256,13 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		]);
 	}
 
+	private getOverlayBuildOptions() {
+		return typeof Worker === "undefined" ? undefined : {
+			routeByOverlaySize: true,
+			config: Tokenizer.getWorkerConfig(), jiebaBinary: Tokenizer.getWorkerBinary(),
+		};
+	}
+
 	private async reloadOverlayRuntimeState(
 		persistentStores: CoverageLexicalV3PersistentStores,
 		activeShard: ResidentShardDescriptor,
@@ -1186,7 +1274,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		);
 		const artifacts =
 			overlayArtifacts ??
-			buildOverlayResidentArtifacts({
+			await buildOverlayResidentArtifactsCooperatively({
 				activeShardId: activeShard.shardId,
 				activeShardGeneration: activeShard.generation,
 				entries:
@@ -1195,6 +1283,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 						activeShardGeneration: activeShard.generation,
 					}),
 				tokenizeDocumentText: (text) => this.getDocumentTerms(text),
+				buildOptions: this.getOverlayBuildOptions(),
 			});
 		// Replay also migrates legacy journal prefixes to immutable cold namespaces.
 		if (overlayArtifacts == null) await this.publishOverlayEvidenceForArtifacts(artifacts);
@@ -1345,6 +1434,11 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		} finally {
 			this.compactAbort = null;
 			this.maintenanceReadEngine = null;
+			if (this.gcSweep == null && persistentStores.storageGcTables != null && generation === this.overlayRecoveryGeneration && !this.maintenanceCancelled) {
+				this.gcSweep = { stores: persistentStores, sweep: createCoverageLexicalV3GcSweep() };
+			}
+			if (this.gcSweep != null && !this.maintenanceRecoveryRequired && persistentStores.compactJobStore != null && persistentStores.compactTempArtifactStore != null) this.gcSweep.cleanupCommitted = true;
+			this.scheduleStorageGc();
 		}
 	}
 
@@ -1359,6 +1453,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 				jobStore: stores.compactJobStore,
 				tempArtifactStore: stores.compactTempArtifactStore,
 				coldEvidencePublisher: this.getColdEvidencePublisher(),
+				deferCommittedGc: true,
 			});
 		}
 		if (generation !== this.overlayRecoveryGeneration) return;
@@ -1408,6 +1503,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			overlayJournalStore: persistentStores.overlayJournalStore,
 			compactJobStore: persistentStores.compactJobStore,
 			compactTempArtifactStore: persistentStores.compactTempArtifactStore,
+			deferCommittedGc: true,
 			indexedSnapshotReader: this.getFileSnapshotStore(),
 			coldEvidencePublisher,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
@@ -1445,15 +1541,11 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		}
 		// Stop admitting old-view readers before GC; defer collection while any lease is live.
 		this.maintenanceReadEngine = null;
-		if (persistentStores.storageGcTables != null && this.activeSearchReaders === 0) {
-			gcResult = await runCoverageLexicalV3StorageGc({
-				tables: persistentStores.storageGcTables,
-				residentIndexView: this.engine.getResidentIndexView(),
-				isCurrent: () => !compactAbort.signal.aborted && maintenanceGeneration === this.overlayRecoveryGeneration,
-				maxRowsToDelete: 256,
-			});
-			snapshotManifestsRemoved = gcResult.snapshotManifestsRemoved;
-			coldEvidenceRowsRemoved = gcResult.coldEvidenceRowsRemoved;
+		if (persistentStores.storageGcTables != null) {
+			this.gcSweep = { stores: persistentStores, sweep: createCoverageLexicalV3GcSweep() };
+			gcResult = await this.runStorageGcBatch(this.gcSweep);
+			snapshotManifestsRemoved = gcResult?.snapshotManifestsRemoved ?? 0;
+			coldEvidenceRowsRemoved = gcResult?.coldEvidenceRowsRemoved ?? 0;
 		}
 		this.lastMaintenanceStats = {
 			...maintenanceResult,
@@ -1949,6 +2041,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private getPersistentStores(): CoverageLexicalV3PersistentStores {
 		const database = this.getDatabase();
 		return {
+			documentGcDatabase: database,
 			productionStores: createDexieCoverageLexicalV3ProductionStores({
 				shardRegistry: database.db.coverageLexicalV3ShardRegistry,
 				invalidations: database.db.coverageLexicalV3Invalidations,

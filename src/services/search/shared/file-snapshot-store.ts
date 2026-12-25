@@ -183,6 +183,22 @@ export type FileSnapshotAvailabilityDebugInfo = Readonly<{
 	shadowGenerationMatch: boolean;
 }>;
 
+/** Cold namespaces become readable only after the caller publishes its journal/registry.
+ * Separate transactions bound encoding and native IDB cloning without exposing partial output.
+ */
+async function publishEvidenceBatches<Input, Row>(
+	rows: readonly Input[],
+	encode: (rows: ReadonlyArray<Input>) => Row[],
+	put: (rows: Row[]) => Promise<unknown>,
+): Promise<void> {
+	for (let offset = 0; offset < rows.length; offset += 128) {
+		const batch = encode(rows.slice(offset, offset + 128));
+		if (batch.length > 0) await put(batch);
+		// Include the final batch: publication must not join the last native put task.
+		await new Promise<void>(resolve => setTimeout(resolve, 0));
+	}
+}
+
 @singleton()
 export class FileSnapshotStore {
 	private static readonly INDEXED_SNAPSHOT_SCAN_BATCH_SIZE = 256;
@@ -457,11 +473,8 @@ export class FileSnapshotStore {
 		if (rows.length === 0) {
 			return;
 		}
-		const persistedRows = encodeLexicalBodyEvidence(rows);
-		if (persistedRows.length === 0) {
-			return;
-		}
-		await this.database.db.lexicalBodyEvidence.bulkPut(persistedRows);
+		await publishEvidenceBatches(rows, encodeLexicalBodyEvidence,
+			batch => this.database.db.lexicalBodyEvidence.bulkPut(batch));
 	}
 
 	async readLexicalHanDocEvidenceForDocs(
@@ -507,11 +520,8 @@ export class FileSnapshotStore {
 		if (rows.length === 0) {
 			return;
 		}
-		const persistedRows = encodeLexicalHanDocEvidence(rows);
-		if (persistedRows.length === 0) {
-			return;
-		}
-		await this.database.db.lexicalHanDocEvidence.bulkPut(persistedRows);
+		await publishEvidenceBatches(rows, encodeLexicalHanDocEvidence,
+			batch => this.database.db.lexicalHanDocEvidence.bulkPut(batch));
 	}
 
 	async readLexicalHanBodyEvidenceForBlocks(
@@ -546,11 +556,8 @@ export class FileSnapshotStore {
 		if (rows.length === 0) {
 			return;
 		}
-		const persistedRows = encodeLexicalHanBodyEvidence(rows);
-		if (persistedRows.length === 0) {
-			return;
-		}
-		await this.database.db.lexicalHanBodyEvidence.bulkPut(persistedRows);
+		await publishEvidenceBatches(rows, encodeLexicalHanBodyEvidence,
+			batch => this.database.db.lexicalHanBodyEvidence.bulkPut(batch));
 	}
 
 	async notifyHybridIndexedRefsChanged(
