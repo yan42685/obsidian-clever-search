@@ -1,3 +1,18 @@
+## [0.3.19] - 2026-12-25
+
+- perf(search): bound lexical maintenance work
+- docs: clarify temporary validation and test fixture layout
+- Improve lexical maintenance search availability and legacy shard advisories
+- Cover queued edits and searchable snapshots during lexical maintenance
+- perf(search): build compact artifacts in lightweight worker
+- perf(search): persist compact artifacts in worker
+- fix(search): preserve overlay evidence and publish folds with worker
+- perf(search): page GC keys and reuse resident evidence roots
+- docs: simplify agent guidance
+- feat: integrate overlay routing lifecycle GC and responsiveness
+- fix(search): preserve GC sweep progress across root changes
+- Show MyNotice through Obsidian global notice area
+
 ## [0.3.18] - 2026-11-24
 
 - style: widen search settings modals
