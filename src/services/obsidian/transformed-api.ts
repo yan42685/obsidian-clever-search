@@ -3,8 +3,9 @@ import { getInstance } from "src/utils/my-lib";
 
 export class MyNotice extends Notice {
 	constructor(text: string, duration = 0) {
-		super("", duration);
-		this.setText(text);
+		// Obsidian's Notice is rendered in the application's global notice area,
+		// regardless of which settings or view initiated the operation.
+		super(text + "\n(clever-search)", duration);
 	}
 
 	setText(text: string): this {
