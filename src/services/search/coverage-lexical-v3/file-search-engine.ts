@@ -68,6 +68,7 @@ import {
 	runCoverageLexicalV3StorageGc,
 	type CoverageLexicalV3StorageGcResult,
 	createCoverageLexicalV3GcSweep,
+	restartCoverageLexicalV3GcSweep,
 	type CoverageLexicalV3StorageGcTables,
 } from "./gc";
 import {
@@ -1039,7 +1040,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	private async runSerializedOverlayTask<T>(task: () => Promise<T>, gcTask = false): Promise<T> {
-		if (!gcTask) this.cancelStorageGc();
+		if (!gcTask) this.cancelStorageGc(true);
 		const operation = this.pendingOverlayRecovery.catch(() => undefined).then(task);
 		this.pendingOverlayRecovery = operation.then(
 			() => undefined,
@@ -1048,18 +1049,33 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		return await operation;
 	}
 
-	private cancelStorageGc(): void {
+	private cancelStorageGc(preserveProgress = false): void {
 		if (this.gcTimer != null) clearTimeout(this.gcTimer);
 		this.gcTimer = null;
-		this.gcSweep = null;
+		if (preserveProgress && this.gcSweep != null) {
+			restartCoverageLexicalV3GcSweep(this.gcSweep.sweep);
+		} else {
+			this.gcSweep = null;
+		}
+	}
+
+	private beginStorageGcSweep(stores: CoverageLexicalV3PersistentStores) {
+		if (this.gcSweep == null) {
+			this.gcSweep = { stores, sweep: createCoverageLexicalV3GcSweep() };
+		} else {
+			this.gcSweep.stores = stores;
+			restartCoverageLexicalV3GcSweep(this.gcSweep.sweep);
+		}
+		return this.gcSweep;
 	}
 
 	notifyRecoveryReferencesReleased(): void {
 		if (this.maintenanceCancelled) return;
 		const stores = this.getPersistentStores();
 		if (stores.storageGcTables == null) return;
-		this.cancelStorageGc();
-		this.gcSweep = { stores, sweep: createCoverageLexicalV3GcSweep(), cleanupCommitted: !this.maintenanceRecoveryRequired && stores.compactJobStore != null && stores.compactTempArtifactStore != null };
+		this.cancelStorageGc(true);
+		const pending = this.beginStorageGcSweep(stores);
+		pending.cleanupCommitted = !this.maintenanceRecoveryRequired && stores.compactJobStore != null && stores.compactTempArtifactStore != null;
 		this.scheduleStorageGc();
 	}
 
@@ -1434,8 +1450,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		} finally {
 			this.compactAbort = null;
 			this.maintenanceReadEngine = null;
-			if (this.gcSweep == null && persistentStores.storageGcTables != null && generation === this.overlayRecoveryGeneration && !this.maintenanceCancelled) {
-				this.gcSweep = { stores: persistentStores, sweep: createCoverageLexicalV3GcSweep() };
+			if (persistentStores.storageGcTables != null && generation === this.overlayRecoveryGeneration && !this.maintenanceCancelled) {
+				this.beginStorageGcSweep(persistentStores);
 			}
 			if (this.gcSweep != null && !this.maintenanceRecoveryRequired && persistentStores.compactJobStore != null && persistentStores.compactTempArtifactStore != null) this.gcSweep.cleanupCommitted = true;
 			this.scheduleStorageGc();
@@ -1542,8 +1558,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		// Stop admitting old-view readers before GC; defer collection while any lease is live.
 		this.maintenanceReadEngine = null;
 		if (persistentStores.storageGcTables != null) {
-			this.gcSweep = { stores: persistentStores, sweep: createCoverageLexicalV3GcSweep() };
-			gcResult = await this.runStorageGcBatch(this.gcSweep);
+			gcResult = await this.runStorageGcBatch(this.beginStorageGcSweep(persistentStores));
 			snapshotManifestsRemoved = gcResult?.snapshotManifestsRemoved ?? 0;
 			coldEvidenceRowsRemoved = gcResult?.coldEvidenceRowsRemoved ?? 0;
 		}

@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import Dexie from "dexie";
-import { runCoverageLexicalV3StorageGc, createCoverageLexicalV3GcSweep } from "src/services/search/coverage-lexical-v3/gc";
+import { runCoverageLexicalV3StorageGc, createCoverageLexicalV3GcSweep, restartCoverageLexicalV3GcSweep } from "src/services/search/coverage-lexical-v3/gc";
 import { buildResidentHotBaseArtifacts } from "src/services/search/coverage-lexical-v3/build";
 
 let serial = 0;
@@ -120,6 +120,25 @@ test("a finite sweep resumes after its scan quota across a live prefix larger th
   for(let i=0;i<5;i++){const result=await runCoverageLexicalV3StorageGc({tables,sweep});if(!result.hasMoreWork){done=true;break;}}
   expect(done).toBe(true);expect(await tables.lexicalBodyEvidence.count()).toBe(2500);
  } finally {await db.delete();}
+});
+
+test("a root change reopens completed tables and wraps the preserved cursor",async()=>{
+ const {db,tables}=await fixture();
+ try{
+  await tables.shardRegistry.put(descriptor);
+  await tables.activeOverlayJournal.put({id:"entry",activeShardId:descriptor.shardId,activeShardGeneration:1,sequence:1});
+  const prefix=descriptor.shardId+"@overlay-1-1:overlay:1:";
+  await tables.lexicalBodyEvidence.bulkPut(Array.from({length:1200},(_,i)=>({id:prefix+(i+1)+":1:0"})));
+  const sweep=createCoverageLexicalV3GcSweep();
+  let result=await runCoverageLexicalV3StorageGc({tables,sweep});
+  while(result.hasMoreWork)result=await runCoverageLexicalV3StorageGc({tables,sweep});
+  expect(sweep.completed.has(tables.lexicalBodyEvidence)).toBe(true);
+  await tables.lexicalBodyEvidence.put({id:"000-newly-collectible:1:1:1:0"});
+  restartCoverageLexicalV3GcSweep(sweep);
+  result=await runCoverageLexicalV3StorageGc({tables,sweep});
+  while(result.hasMoreWork)result=await runCoverageLexicalV3StorageGc({tables,sweep});
+  expect(await tables.lexicalBodyEvidence.count()).toBe(1200);
+ }finally{await db.delete();}
 });
 
 test("cancelling while enumerating one very large resident document never collects its evidence",async()=>{

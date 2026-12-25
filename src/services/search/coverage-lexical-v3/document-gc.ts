@@ -16,8 +16,14 @@ export async function collectDeletedDocumentHistory(params: {
 	const db = params.database.db;
 	let rowsRemoved = 0;
 	if (params.cursor.complete || params.isCurrent?.() === false) return { rowsRemoved, hasMoreWork: false };
-	const page = params.cursor.after == null ? db.docRegistry.orderBy(":id") : db.docRegistry.where(":id").above(params.cursor.after);
-	const rows = await page.limit(32).toArray();
+	let page = params.cursor.after == null ? db.docRegistry.orderBy(":id") : db.docRegistry.where(":id").above(params.cursor.after);
+	let rows = await page.limit(32).toArray();
+	if (rows.length === 0 && params.cursor.after != null) {
+		// A reopened sweep must wrap to include identities that became collectible
+		// before the previous pass's cursor.
+		params.cursor.after = undefined;
+		rows = await db.docRegistry.orderBy(":id").limit(32).toArray();
+	}
 	for (const row of rows) {
 		await yieldToSearch();
 		if (params.isCurrent?.() === false) return { rowsRemoved, hasMoreWork: false };

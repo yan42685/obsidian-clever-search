@@ -68,6 +68,15 @@ export type CoverageLexicalV3StorageGcResult = Readonly<{
 export function createCoverageLexicalV3GcSweep() {
 	return { cursors: new Map<object, string>(), completed: new Set<object>(), documents: {} as DocumentGcCursor };
 }
+
+/** Re-evaluate roots without throwing away bounded key-page progress. */
+export function restartCoverageLexicalV3GcSweep(
+	sweep: ReturnType<typeof createCoverageLexicalV3GcSweep>,
+): ReturnType<typeof createCoverageLexicalV3GcSweep> {
+	sweep.completed.clear();
+	sweep.documents.complete = false;
+	return sweep;
+}
 const partialKeyScans = new WeakMap<object, string>();
 
 export async function runCoverageLexicalV3StorageGc(params: {
@@ -314,7 +323,18 @@ export async function runCoverageLexicalV3StorageGc(params: {
 			const page = after == null ? table.orderBy(":id") : table.where(":id").above(after);
 			const keys = await page.limit(256).primaryKeys();
 			if (params.isCurrent?.() === false) break;
-			if (keys.length === 0) { complete = true; break; }
+			if (keys.length === 0) {
+				if (after != null) {
+					// A root change may reopen a table whose cursor was already at its
+					// old tail. Wrap once so keys that became collectible before the
+					// cursor are reconsidered under the new roots.
+					after = undefined;
+					params.sweep?.cursors.delete(table);
+					continue;
+				}
+				complete = true;
+				break;
+			}
 			for (const key of keys) {
 				if (remainingDeletes <= 0 || deleted >= tableBudget || params.isCurrent?.() === false) break;
 				if (!keepKey(key)) {
@@ -329,7 +349,8 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		}
 		if (complete) {
 			partialKeyScans.delete(table);
-			params.sweep?.cursors.delete(table);
+			if (after != null) params.sweep?.cursors.set(table, after);
+			else params.sweep?.cursors.delete(table);
 			params.sweep?.completed.add(table);
 		} else if (params.isCurrent?.() !== false) {
 			hasMoreWork = true;
