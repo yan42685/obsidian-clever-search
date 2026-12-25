@@ -20,6 +20,7 @@ import type { CoverageLexicalV3ResidentShardArtifactStore } from "./artifact-loa
 import {
 	buildCompactArtifacts,
 	type CompactBuildOptions,
+	type CompactWorkerPersistence,
 } from "./compact/build-client";
 import {
 	chooseNextCompactPlan,
@@ -274,13 +275,19 @@ async function maybeRunOneCompactJob(params: {
 	await params.compactJobStore.saveJob(job);
 	// Until ready_to_commit is durable, cancellation leaves only discardable output.
 	let ready = false;
+	let workerPersistence: CompactWorkerPersistence | undefined;
 	try {
 		const artifacts = await buildCompactArtifacts(
 			documents,
 			outputDescriptor,
 			params.tokenizeDocumentText,
-			params.compactBuildOptions,
+			{
+				...params.compactBuildOptions,
+				jobId: job.jobId,
+				createdAt: params.now,
+			},
 		);
+		workerPersistence = artifacts.workerPersistence;
 		const tempArtifact: CompactTempArtifact = {
 			jobId: job.jobId,
 			outputShardId,
@@ -296,7 +303,9 @@ async function maybeRunOneCompactJob(params: {
 			createdAt: params.now,
 		};
 		checkCompactCancelled(params.compactBuildOptions);
-		await params.compactTempArtifactStore.saveTempArtifact(tempArtifact);
+		if (!workerPersistence) {
+			await params.compactTempArtifactStore.saveTempArtifact(tempArtifact);
+		}
 		await yieldToSearch();
 		checkCompactCancelled(params.compactBuildOptions);
 		// The edit queue remains serialized on the host. Reject a changed input view
@@ -319,6 +328,7 @@ async function maybeRunOneCompactJob(params: {
 		};
 		await params.compactJobStore.saveJob(readyJob);
 		ready = true;
+		workerPersistence?.markReady();
 		// Durable intent is the commit boundary. Once crossed, finish the original
 		// cold -> resident -> registry -> committed order, including during unload.
 		const committed = await commitCompactTempArtifact({
@@ -327,6 +337,7 @@ async function maybeRunOneCompactJob(params: {
 			jobStore: params.compactJobStore,
 			tempArtifactStore: params.compactTempArtifactStore,
 			tempArtifact,
+			workerPersistence,
 			job: readyJob,
 			outputDescriptor,
 			coldEvidencePublisher: params.coldEvidencePublisher,
@@ -335,6 +346,7 @@ async function maybeRunOneCompactJob(params: {
 		return committed.committed;
 	} catch (error) {
 		if (!ready) {
+			workerPersistence?.dispose();
 			// Save abort first; a crash while deleting the temp cannot resurrect intent.
 			await params.compactJobStore.saveJob({
 				...job,
@@ -344,6 +356,8 @@ async function maybeRunOneCompactJob(params: {
 			await params.compactTempArtifactStore.removeTempArtifact(job.jobId);
 		}
 		throw error;
+	} finally {
+		workerPersistence?.dispose();
 	}
 }
 

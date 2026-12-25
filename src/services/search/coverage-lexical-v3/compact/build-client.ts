@@ -11,10 +11,23 @@ import { yieldToSearch } from "../yield-to-search";
 import type {
 	CompactBuildRequest,
 	CompactBuildResponse,
+	CompactWorkerStorage,
 } from "./build-protocol";
 declare const __COMPACT_BUILD_WORKER_SOURCE__: string;
+export type CompactWorkerPersistence = Readonly<{
+	markReady: () => void;
+	publishCold: () => Promise<void>;
+	publishResident: () => Promise<void>;
+	dispose: () => void;
+}>;
+export type CompactBuiltArtifacts = ResidentHotBaseArtifacts & {
+	workerPersistence?: CompactWorkerPersistence;
+};
 export type CompactBuildOptions = Readonly<{
 	config?: TokenizerConfig;
+	storage?: Omit<CompactWorkerStorage, "jobId" | "createdAt">;
+	jobId?: string;
+	createdAt?: number;
 	jiebaBinary?: ArrayBuffer;
 	signal?: AbortSignal;
 	isCurrent?: () => boolean;
@@ -22,13 +35,13 @@ export type CompactBuildOptions = Readonly<{
 	factory?: (source: string) => Worker;
 }>;
 
-/** One worker per compact transaction. Failures fall back before any publication. */
+/** One worker per compact job. Build failures fall back before durable ready intent. */
 export async function buildCompactArtifacts(
 	documents: readonly IndexedDocument[],
 	descriptor: ResidentShardDescriptor,
 	tokenize?: V3DocumentTokenizer,
 	options: CompactBuildOptions = {},
-): Promise<ResidentHotBaseArtifacts> {
+): Promise<CompactBuiltArtifacts> {
 	const cancelled = () => options.signal?.aborted === true;
 	if (cancelled()) throw new Error("Compact cancelled");
 	if (
@@ -61,7 +74,9 @@ async function runWorker(
 	descriptor: ResidentShardDescriptor,
 	options: CompactBuildOptions,
 	source: string,
-): Promise<ResidentHotBaseArtifacts> {
+): Promise<CompactBuiltArtifacts> {
+	let keepAlive = false;
+	let disposed = false;
 	let url: string | undefined;
 	let worker: Worker | undefined;
 	let waiter:
@@ -120,7 +135,20 @@ async function runWorker(
 			? options.jiebaBinary
 			: undefined;
 		expectAck(
-			await exchange({ type: "init", config: options.config!, descriptor, jiebaBinary }),
+			await exchange({
+				type: "init",
+				config: options.config!,
+				descriptor,
+				jiebaBinary,
+				storage:
+					options.storage && options.jobId
+						? {
+								...options.storage,
+								jobId: options.jobId,
+								createdAt: options.createdAt ?? Date.now(),
+							}
+						: undefined,
+			}),
 		);
 		let batch: IndexedDocument[] = [];
 		let bytes = 0;
@@ -149,15 +177,62 @@ async function runWorker(
 		}
 		if (response.type !== "done") throw new Error("Unexpected compact output");
 		if (options.signal?.aborted) throw new Error("Compact cancelled");
+		const dispose = () => {
+			if (disposed) return;
+			disposed = true;
+			keepAlive = false;
+			worker?.terminate();
+			if (url != null) {
+				URL.revokeObjectURL(url);
+				url = undefined;
+			}
+			options.signal?.removeEventListener("abort", abort);
+		};
+		let workerPersistence: CompactWorkerPersistence | undefined;
+		if (response.persisted) {
+			if (!options.storage || !options.jobId)
+				throw new Error("Unexpected compact persistence");
+			keepAlive = true;
+			const command = async (type: "persist-cold" | "persist-resident") => {
+				let timeout: ReturnType<typeof setTimeout> | undefined;
+				try {
+					expectAck(
+						await Promise.race([
+							exchange({ type }),
+							new Promise<never>((_, reject) => {
+								timeout = setTimeout(() => {
+									fail(new Error("Compact storage timeout"));
+									reject(new Error("Compact storage timeout"));
+								}, options.timeoutMs ?? 120000);
+							}),
+						]),
+					);
+				} finally {
+					if (timeout) clearTimeout(timeout);
+				}
+			};
+			workerPersistence = {
+				markReady: () => {
+					options.signal?.removeEventListener("abort", abort);
+					if (failure?.message === "Compact cancelled") failure = undefined;
+				},
+				publishCold: () => command("persist-cold"),
+				publishResident: () => command("persist-resident"),
+				dispose,
+			};
+		}
 		return {
+			...(workerPersistence ? { workerPersistence } : {}),
 			base: response.base,
 			fuzzyRescueIndex: response.fuzzyRescueIndex,
 			...cold,
-		} as ResidentHotBaseArtifacts;
+		} as CompactBuiltArtifacts;
 	} finally {
 		clearTimeout(timer);
-		options.signal?.removeEventListener("abort", abort);
-		worker?.terminate();
-		if (url != null) URL.revokeObjectURL(url);
+		if (!keepAlive && !disposed) {
+			options.signal?.removeEventListener("abort", abort);
+			worker?.terminate();
+			if (url != null) URL.revokeObjectURL(url);
+		}
 	}
 }

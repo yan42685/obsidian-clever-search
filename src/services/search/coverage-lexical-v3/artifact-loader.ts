@@ -25,6 +25,10 @@ export type CoverageLexicalV3ResidentShardArtifactRow = Readonly<{
 export type CoverageLexicalV3ResidentShardArtifactStore =
 	CoverageLexicalV3ResidentShardArtifactLoader &
 		Readonly<{
+			/** Called only after a Worker resident transaction has durably completed. */
+			rememberPersistedResidentShardArtifact?: (
+				descriptor: ResidentShardDescriptor, shard: ResidentShard,
+			) => void;
 			publishResidentShardArtifact: (params: {
 				descriptor: ResidentShardDescriptor;
 				shard: ResidentShard;
@@ -131,6 +135,9 @@ export function cachePublishedResidentShardArtifacts(
 	const key = (descriptor: Pick<ResidentShardDescriptor, "shardId" | "artifactOwner" | "generation">) =>
 		JSON.stringify([descriptor.shardId, descriptor.artifactOwner, descriptor.generation]);
 	return {
+		rememberPersistedResidentShardArtifact: (descriptor, shard) => {
+			published.set(key(descriptor), shard);
+		},
 		loadResidentShard: async descriptor =>
 			published.get(key(descriptor)) ?? await store.loadResidentShard(descriptor),
 		publishResidentShardArtifact: async params => {

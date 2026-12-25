@@ -3,15 +3,27 @@ import type { TokenizerConfig } from "../../tokenizer-core";
 import type { ResidentHotBaseArtifacts } from "../build";
 import type { ResidentShardDescriptor } from "../shards";
 
+export type CompactWorkerStorage = Readonly<{
+	databaseName: string;
+	tempTable: string;
+	residentTable: string;
+	bodyTable: string;
+	hanDocTable: string;
+	hanBodyTable: string;
+	jobId: string;
+	createdAt: number;
+}>;
 export type CompactBuildRequest =
 	| {
 			type: "init";
 			config: TokenizerConfig;
 			descriptor: ResidentShardDescriptor;
 			jiebaBinary?: ArrayBuffer;
+			storage?: CompactWorkerStorage;
 	  }
 	| { type: "documents"; documents: readonly IndexedDocument[] }
 	| { type: "build" }
+	| { type: "persist-cold" | "persist-resident" }
 	| { type: "ack" };
 export type CompactBuildResponse =
 	| { type: "ack" }
@@ -22,6 +34,7 @@ export type CompactBuildResponse =
 	  }
 	| {
 			type: "done";
+			persisted?: boolean;
 			base: ResidentHotBaseArtifacts["base"];
 			fuzzyRescueIndex: ResidentHotBaseArtifacts["fuzzyRescueIndex"];
 	  }

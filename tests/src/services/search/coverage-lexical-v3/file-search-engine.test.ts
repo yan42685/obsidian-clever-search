@@ -4971,3 +4971,12 @@ test("clearIndex cancels the current compact without disabling later maintenance
  expect(controller.signal.aborted).toBe(true);
  expect(engine.maintenanceCancelled).toBe(false);
 });
+
+test("production persistent-store assembly supplies the existing database and exact D table names", () => {
+ const engine = new CoverageLexicalV3FileSearchEngine();
+ const names = ["coverageLexicalV3ShardRegistry", "coverageLexicalV3Invalidations", "coverageLexicalV3ResidentShardArtifacts", "coverageLexicalV3ActiveOverlayJournal", "coverageLexicalV3SnapshotManifests", "coverageLexicalV3CompactJobs", "coverageLexicalV3CompactTempArtifacts", "lexicalBodyEvidence", "lexicalHanDocEvidence", "lexicalHanBodyEvidence"];
+ const db = {name: "already-open-database", transaction: jest.fn(), ...Object.fromEntries(names.map(name => [name, {name}]))};
+ engine.getDatabase = () => ({db});
+ expect(engine.getPersistentStores().workerStorage).toEqual({databaseName: db.name, tempTable: "coverageLexicalV3CompactTempArtifacts", residentTable: "coverageLexicalV3ResidentShardArtifacts", bodyTable: "lexicalBodyEvidence", hanDocTable: "lexicalHanDocEvidence", hanBodyTable: "lexicalHanBodyEvidence"});
+ expect(db.transaction).not.toHaveBeenCalled();
+});

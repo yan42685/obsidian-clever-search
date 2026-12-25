@@ -181,6 +181,7 @@ type CoverageLexicalV3PersistentStores = Readonly<{
 	snapshotStore: CoverageLexicalV3SnapshotStore;
 	compactJobStore?: CompactJobManifestStore;
 	compactTempArtifactStore?: CompactTempArtifactStore;
+	workerStorage?: import("./compact/build-client").CompactBuildOptions["storage"];
 	storageGcTables?: CoverageLexicalV3StorageGcTables;
 }>;
 
@@ -1369,6 +1370,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			coldEvidencePublisher,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
 			compactBuildOptions: {
+				storage: persistentStores.workerStorage,
 				config: compactConfig,
 				jiebaBinary: Tokenizer.getWorkerBinary(),
 				signal: compactAbort.signal,
@@ -1929,6 +1931,14 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			compactJobStore: new DexieCompactJobManifestStore(
 				database.db.coverageLexicalV3CompactJobs,
 			),
+			workerStorage: {
+				databaseName: database.db.name,
+				tempTable: database.db.coverageLexicalV3CompactTempArtifacts.name,
+				residentTable: database.db.coverageLexicalV3ResidentShardArtifacts.name,
+				bodyTable: database.db.lexicalBodyEvidence.name,
+				hanDocTable: database.db.lexicalHanDocEvidence.name,
+				hanBodyTable: database.db.lexicalHanBodyEvidence.name,
+			},
 			compactTempArtifactStore: new DexieCompactTempArtifactStore(
 				database.db.coverageLexicalV3CompactTempArtifacts,
 			),

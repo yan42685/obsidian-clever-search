@@ -1,3 +1,4 @@
+import type { CompactWorkerPersistence } from "./build-client";
 import { yieldToSearch } from "../yield-to-search";
 import type { CoverageLexicalV3ResidentShardArtifactStore } from "../artifact-loader";
 import type { ActiveShardColdEvidencePublisher } from "../active-shard-publisher";
@@ -25,6 +26,7 @@ export async function commitCompactTempArtifact(params: {
 	job: CompactJobManifest;
 	outputDescriptor: ResidentShardDescriptor;
 	tempArtifact?: CompactTempArtifact;
+	workerPersistence?: CompactWorkerPersistence;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	now?: number;
 }): Promise<CompactCommitResult> {
@@ -48,16 +50,24 @@ export async function commitCompactTempArtifact(params: {
 		};
 	}
 	await yieldToSearch();
-	await publishTempArtifactColdEvidence(
-		params.coldEvidencePublisher,
-		tempArtifact,
-	);
+	if (params.workerPersistence) {
+		await params.workerPersistence.publishCold();
+	} else {
+		await publishTempArtifactColdEvidence(params.coldEvidencePublisher, tempArtifact);
+	}
 	await yieldToSearch();
-	await params.residentShardArtifactStore.publishResidentShardArtifact({
-		descriptor: params.outputDescriptor,
-		shard: tempArtifact.shard,
-		createdAt: params.now ?? Date.now(),
-	});
+	if (params.workerPersistence) {
+		await params.workerPersistence.publishResident();
+		params.residentShardArtifactStore.rememberPersistedResidentShardArtifact?.(
+			params.outputDescriptor, tempArtifact.shard,
+		);
+	} else {
+		await params.residentShardArtifactStore.publishResidentShardArtifact({
+			descriptor: params.outputDescriptor,
+			shard: tempArtifact.shard,
+			createdAt: params.now ?? Date.now(),
+		});
+	}
 	await yieldToSearch();
 	const registry = await params.stores.shardRegistry.loadRegistry();
 	const inputShardIds = new Set(params.job.inputShardIds);

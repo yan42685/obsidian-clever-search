@@ -1639,3 +1639,28 @@ C 的源码、完整补丁和测试已备份于 tmp，实验结果仅作历史�
 Repack 仍出现 >400ms 停顿；方案 C 改善不稳定，故未纳入本提交。没有方案 B、
 阈值调整或编辑策略变化。D 仅在独立 tmp 副本试验，不作为本阶段已实现能力。
 未运行 Obsidian，未改根 main.js 或真实配置、笔记、数据库。
+
+
+### 2026-12-25 方案 D 正式接入（本地提交，未部署）
+
+D 已接入 `file-search-engine` 的生产维护装配，数据库名及五张目标表名来自已经打开的
+数据库。Worker 只连接既有 schema，拒绝创建/升级，校验 keyPath；版本变化时关闭
+连接并中止事务。继续复用 Tokenizer 缓存的 Jieba binary，不新增下载、WASM 内嵌或
+分发文件；仍使用原 full-temp/resident 格式、原 32 篇/256KiB 输入与 64 行冷批。
+冷证据编码已抽取为两端共享的 `shared/lexical-evidence-codec.ts`，不保留实验复制。
+
+成功顺序为 building → Worker 完整 temp 事务完成 → 仅回传一次 hot → 宿主取消、
+配置、输入代际及 invalidation 校验 → durable ready → Worker cold → Worker resident
+→ 宿主维护内 hot 缓存 → registry → committed。主线程成功路径不再整包写 temp 或
+resident，也不回读完整 temp。缓存只能在 resident 事务完成后登记。
+
+ready 前故障退出 Worker 后采用原 cooperative 路径；取消不回退，清理时先停止
+Worker，再记录 aborted/删除 temp。ready 后不对热视图伪造完整冷产物，不自动从头
+重建；保留 full-temp 和 ready 日志，原恢复器以 cold→resident→registry→committed
+重放；相同 ID 的冷行覆盖幂等。ready 落盘中取消仍完成既定提交；若 Worker 已失效则
+保留 ready 意图供恢复。半写 cold/resident 不改变 registry。未引入 B/C、分块格式
+或阈值调整。稳定回归覆盖原生事务 abort、版本变化、原格式、主线程成功路径无大写
+以及各提交阶段故障与恢复。验证与包体证据见 `tmp/d-production-20261225/REPORT.md`。
+
+本阶段完成 D 接入；不声明串行编辑等待、Overlay 或 Fold 的 Worker 迁移已经解决。
+后续 Overlay/Fold 研究只在 tmp 隔离副本进行，不包含本次提交。

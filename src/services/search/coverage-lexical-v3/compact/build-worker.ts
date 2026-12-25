@@ -1,4 +1,5 @@
-﻿import init, { cut_for_search } from "jieba-wasm/pkg/web/jieba_rs_wasm";
+﻿import { WorkerArtifactPersistence } from "./worker-persistence";
+import init, { cut_for_search } from "jieba-wasm/pkg/web/jieba_rs_wasm";
 import { TokenizerCore } from "../../tokenizer-core";
 import { buildResidentHotBaseArtifacts } from "../build";
 import { buildShardColdEvidenceRows } from "../build/cold-evidence-rows";
@@ -16,6 +17,7 @@ const scope = self as unknown as {
 		transfer?: Transferable[],
 	) => void;
 };
+let storage: WorkerArtifactPersistence | undefined;
 let documents: IndexedDocument[] = [];
 let tokenizer: TokenizerCore;
 let descriptor: ResidentShardDescriptor;
@@ -36,12 +38,25 @@ scope.onmessage = (event) => {
 	void (async () => {
 		if (request.type === "init") {
 			descriptor = request.descriptor;
+			if (request.storage) {
+				storage = new WorkerArtifactPersistence(request.storage, descriptor);
+				await storage.open();
+			}
 			if (request.config.enableChinesePatch) {
-				if (request.jiebaBinary == null) throw new Error("Missing cached jieba binary");
+				if (request.jiebaBinary == null)
+					throw new Error("Missing cached jieba binary");
 				const binary = new Uint8Array(request.jiebaBinary);
 				await init(binary);
 			}
 			tokenizer = new TokenizerCore(request.config, { cut: cut_for_search });
+			scope.postMessage({ type: "ack" });
+		} else if (
+			request.type === "persist-cold" ||
+			request.type === "persist-resident"
+		) {
+			if (!storage) throw new Error("Missing storage session");
+			if (request.type === "persist-cold") await storage.publishCold();
+			else await storage.publishResident();
 			scope.postMessage({ type: "ack" });
 		} else if (request.type === "documents") {
 			for (const document of request.documents) documents.push(document);
@@ -52,6 +67,21 @@ scope.onmessage = (event) => {
 			);
 			documents = [];
 			const rows = buildShardColdEvidenceRows(artifacts, descriptor);
+			if (storage) {
+				await storage.saveTemp(artifacts, rows);
+				// Retain durable full output in this worker; transfer only a cloned hot view once.
+				const hot = structuredClone({
+					base: artifacts.base,
+					fuzzyRescueIndex: artifacts.fuzzyRescueIndex,
+				});
+				const output: CompactBuildResponse = {
+					type: "done",
+					...hot,
+					persisted: true,
+				};
+				scope.postMessage(output, transferableBuffers(output));
+				return;
+			}
 			for (const kind of [
 				"bodyEvidenceRows",
 				"hanDocEvidenceRows",
@@ -73,7 +103,8 @@ scope.onmessage = (event) => {
 			};
 			scope.postMessage(output, transferableBuffers(output));
 		}
-	})().catch((error) =>
-		scope.postMessage({ type: "error", message: String(error) }),
-	);
+	})().catch((error) => {
+		storage?.close();
+		scope.postMessage({ type: "error", message: String(error) });
+	});
 };
