@@ -93,6 +93,10 @@ export class LexicalEngine {
 		this.fileSearchEngine.clearIndex();
   }
 
+	cancelPendingMaintenance(): void {
+		this.fileSearchEngine.cancelPendingMaintenance?.();
+	}
+
 	clearIndex(): void {
 		this.fileSearchEngine.clearIndex();
 		this._isReady = false;

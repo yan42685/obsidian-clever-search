@@ -286,48 +286,8 @@ async function resolveCurrentActiveDocuments(params: {
 	});
 }
 
-export function buildShardColdEvidenceRows(
-	artifacts: ResidentHotBaseArtifacts,
-	descriptor: Pick<ResidentShardDescriptor, "shardId" | "generation">,
-): ResidentShardColdEvidenceRows {
-	return {
-		bodyEvidenceRows: artifacts.bodyEvidenceRows.map((row) => ({
-			...row,
-			id: buildLexicalBlockEvidenceRowId({
-				shardId: descriptor.shardId,
-				shardGeneration: descriptor.generation,
-				docRef: row.docRef,
-				generation: row.generation,
-				blockOrdinal: row.blockOrdinal,
-			}),
-			shardId: descriptor.shardId,
-			shardGeneration: descriptor.generation,
-		})),
-		hanDocEvidenceRows: artifacts.hanDocEvidenceRows.map((row) => ({
-			...row,
-			id: buildLexicalDocEvidenceRowId({
-				shardId: descriptor.shardId,
-				shardGeneration: descriptor.generation,
-				docRef: row.docRef,
-				generation: row.generation,
-			}),
-			shardId: descriptor.shardId,
-			shardGeneration: descriptor.generation,
-		})),
-		hanBodyEvidenceRows: artifacts.hanBodyEvidenceRows.map((row) => ({
-			...row,
-			id: buildLexicalBlockEvidenceRowId({
-				shardId: descriptor.shardId,
-				shardGeneration: descriptor.generation,
-				docRef: row.docRef,
-				generation: row.generation,
-				blockOrdinal: row.blockOrdinal,
-			}),
-			shardId: descriptor.shardId,
-			shardGeneration: descriptor.generation,
-		})),
-	};
-}
+export { buildShardColdEvidenceRows } from "./build/cold-evidence-rows";
+import { buildShardColdEvidenceRows } from "./build/cold-evidence-rows";
 
 async function buildResidentShardArtifacts(
 	descriptor: ResidentShardDescriptor,

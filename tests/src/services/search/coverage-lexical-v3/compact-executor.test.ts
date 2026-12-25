@@ -435,3 +435,52 @@ describe("coverage lexical v3 compact executor", () => {
 		expect(await jobStore.loadJobs()).toHaveLength(0);
 	});
 });
+
+test("recovery after visible registry flip never republishes or reloads the large temp", async () => {
+ const stores = createMemoryCoverageLexicalV3ProductionStores({ registry: [descriptor("sealed-1", "garbage"), descriptor("sealed-2", "garbage"), descriptor("sealed-3", "sealed")] });
+ const artifactStore = createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable<CoverageLexicalV3ResidentShardArtifactRow, string>(row => row.id));
+ const jobs = new MemoryCompactJobManifestStore([job("ready_to_commit")]);
+ const tempStore = new MemoryCompactTempArtifactStore();
+ const load = jest.spyOn(tempStore, "loadTempArtifact");
+ const publish = jest.spyOn(artifactStore, "publishResidentShardArtifact");
+ await runCompactMaintenanceHeal({ stores, residentShardArtifactStore: artifactStore, jobStore: jobs, tempArtifactStore: tempStore });
+ expect(load).not.toHaveBeenCalled(); expect(publish).not.toHaveBeenCalled();
+ expect((await jobs.loadJobs())[0].status).toBe("committed");
+});
+
+
+test("cold persistence preserves publisher receiver and bounded batches", async () => {
+	const stores = createMemoryCoverageLexicalV3ProductionStores({
+		registry: [descriptor("sealed-1", "sealed"), descriptor("sealed-2", "sealed")],
+	});
+	const artifacts = buildResidentHotBaseArtifacts([doc("merged.md", "merged target", 3)]);
+	const batchSizes: number[] = [];
+	const publisher = {
+		async publishBodyEvidence(rows: typeof artifacts.bodyEvidenceRows) {
+			expect(this).toBe(publisher);
+			batchSizes.push(rows.length);
+		},
+	};
+	const outputDescriptor = descriptor("sealed-3", "sealed");
+	const result = await commitCompactTempArtifact({
+		stores,
+		residentShardArtifactStore: createDexieCoverageLexicalV3ResidentShardArtifactStore(
+			new FakeArtifactTable<CoverageLexicalV3ResidentShardArtifactRow, string>(row => row.id),
+		),
+		jobStore: new MemoryCompactJobManifestStore(),
+		tempArtifactStore: new MemoryCompactTempArtifactStore(),
+		job: job("ready_to_commit"),
+		outputDescriptor,
+		tempArtifact: {
+			jobId: "job-ready_to_commit",
+			outputShardId: "sealed-3",
+			outputDescriptor,
+			shard: residentShard("sealed-3", [doc("merged.md", "merged target", 3)]),
+			bodyEvidenceRows: Array.from({ length: 130 }, () => artifacts.bodyEvidenceRows[0]),
+			createdAt: 1,
+		},
+		coldEvidencePublisher: publisher,
+	});
+	expect(result.committed).toBe(true);
+	expect(batchSizes).toEqual([64, 64, 2]);
+});

@@ -1,6 +1,12 @@
 // @ts-nocheck
 jest.mock("src/services/search/tokenizer", () => ({
-	Tokenizer: class MockTokenizerToken {},
+	Tokenizer: class MockTokenizerToken {
+		static getConfig() {
+			return { enableChinesePatch: false, enableStopWordsZh: false, enableStopWordsEn: false };
+		}
+		static getWorkerBinary() { return undefined; }
+		static getWorkerConfig() { return undefined; }
+	},
 }));
 
 import type { IndexedDocument } from "src/globals/search-types";
@@ -4944,4 +4950,24 @@ test("clear during cooperative overlay build cancels before evidence and journal
  expect(engine.getIndexedDocumentCount()).toBe(0);
  expect(append).not.toHaveBeenCalled();
  expect(evidence.publishLexicalBodyEvidence).not.toHaveBeenCalled();
+});
+
+
+test("unload cancellation aborts the current compact and prevents queued maintenance from starting", async () => {
+ const engine = new CoverageLexicalV3FileSearchEngine();
+ const controller = new AbortController();
+ engine.compactAbort = controller;
+ engine.runPostSnapshotMaintenanceInternal = jest.fn(async () => {});
+ engine.cancelPendingMaintenance();
+ expect(controller.signal.aborted).toBe(true);
+ await engine.runPostSnapshotMaintenance({});
+ expect(engine.runPostSnapshotMaintenanceInternal).not.toHaveBeenCalled();
+});
+
+test("clearIndex cancels the current compact without disabling later maintenance", () => {
+ const engine = new CoverageLexicalV3FileSearchEngine();
+ const controller = new AbortController(); engine.compactAbort = controller;
+ engine.clearIndex();
+ expect(controller.signal.aborted).toBe(true);
+ expect(engine.maintenanceCancelled).toBe(false);
 });

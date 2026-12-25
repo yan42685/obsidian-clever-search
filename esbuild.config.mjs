@@ -169,7 +169,7 @@ async function removeStaleBundleAnalysis() {
     }
 }
 
-const DIST_PATH = "dist";
+const DIST_PATH = process.env.CS_BUILD_OUTDIR || "dist";
 const DEV_COMMAND_REGISTRY_STUB_PATH = pathUtil.resolve(
     "src/services/obsidian/command-registry.noop.ts",
 );
@@ -182,6 +182,14 @@ const outDir = prod ? DIST_PATH : "./";
 if (prod && !existsSync(DIST_PATH)) {
     mkdirSync(DIST_PATH, { recursive: true });
 }
+
+// Independently bundle in memory: the release needs no compact worker sidecar.
+const compactWorker = await esbuild.build({
+    entryPoints: ["src/services/search/coverage-lexical-v3/compact/build-worker.ts"],
+    bundle: true, write: false, format: "iife", platform: "browser", target: "es2020",
+    banner: { js: "/* COMPACT_BUILD_WORKER_V1 */" },
+    minify: prod,
+});
 
 const esbuildConfig = {
     banner: {
@@ -219,6 +227,7 @@ const esbuildConfig = {
     treeShaking: true,
     outdir: outDir, 
     define: {
+        __COMPACT_BUILD_WORKER_SOURCE__: JSON.stringify(compactWorker.outputFiles[0].text),
         "process.env.NODE_ENV": prod ? '"production"' : '"development"',
         __DEV__: prod ? "false" : "true",
     },

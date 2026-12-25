@@ -90,6 +90,7 @@ export interface FileSearchEngine {
 	readonly supportsSerialization: boolean;
 	reIndexAll(data: IndexedDocument[] | SerializedFileSearchIndex): Promise<boolean>;
 	clearIndex(): void;
+	cancelPendingMaintenance?(): void;
 	addDocuments(documents: IndexedDocument[]): Promise<void>;
 	deleteDocuments(paths: string[]): void;
 	moveDocument?(

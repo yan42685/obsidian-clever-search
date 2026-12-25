@@ -53,13 +53,12 @@ import {
 	type EvidencePackingProfile,
 	type PackingProfileQueryContext,
 } from "./ranking";
-import {
-	buildLexicalBlockEvidenceRowId,
-	buildLexicalDocEvidenceRowId,
-	type LexicalBodyEvidencePublishRow,
-	type LexicalBodyEvidenceSnapshot,
-	type LexicalHanBodyEvidenceSnapshot,
-	type LexicalHanDocEvidenceSnapshot,
+import { buildLexicalBlockEvidenceRowId, buildLexicalDocEvidenceRowId } from "../shared/evidence-row-id";
+import type {
+	LexicalBodyEvidencePublishRow,
+	LexicalBodyEvidenceSnapshot,
+	LexicalHanBodyEvidenceSnapshot,
+	LexicalHanDocEvidenceSnapshot,
 } from "../shared/file-snapshot-store";
 
 export type CoverageLexicalV3SearchResult = Readonly<{

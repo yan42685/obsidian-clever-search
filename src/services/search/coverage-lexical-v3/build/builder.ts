@@ -1,3 +1,4 @@
+import type { LexicalBodyEvidencePublishRow } from "../../shared/file-snapshot-store";
 import { estimateDocumentSourceBytes } from "../append-planner";
 ﻿import type { IndexedDocument } from "src/globals/search-types";
 import type {
@@ -58,8 +59,7 @@ import {
 import {
 	buildLexicalBlockEvidenceRowId,
 	buildLexicalDocEvidenceRowId,
-	type LexicalBodyEvidencePublishRow,
-} from "../../shared/file-snapshot-store";
+} from "../../shared/evidence-row-id";
 
 const textEncoder = new TextEncoder();
 

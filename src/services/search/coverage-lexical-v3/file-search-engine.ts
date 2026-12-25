@@ -39,6 +39,7 @@ import type {
 import {
 	createDexieCoverageLexicalV3ResidentShardArtifactStore,
 	reuseResidentShardArtifacts,
+	cachePublishedResidentShardArtifacts,
 	type CoverageLexicalV3ResidentShardArtifactStore,
 } from "./artifact-loader";
 import { bootstrapCoverageLexicalV3Engine } from "./bootstrap";
@@ -329,6 +330,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	readonly supportsSerialization = false;
 
 	private engine = new CoverageLexicalV3Engine();
+	private compactAbort: AbortController | null = null;
+	private maintenanceCancelled = false;
 	private maintenanceReadEngine: CoverageLexicalV3Engine | null = null;
 	private overlayReadEngine: CoverageLexicalV3Engine | null = null;
 	private activeSearchReaders = 0;
@@ -366,7 +369,13 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		return true;
 	}
 
+	cancelPendingMaintenance(): void {
+		this.maintenanceCancelled = true;
+		this.compactAbort?.abort();
+	}
+
 	clearIndex(): void {
+		this.compactAbort?.abort();
 		this.maintenanceReadEngine = null;
 		this.overlayReadEngine = null;
 		this.residentRebuildGeneration += 1;
@@ -882,6 +891,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 
 	private async reloadRuntimeFromPersistentStores(
 		persistentStores: CoverageLexicalV3PersistentStores,
+		isCancelled: () => boolean = () => false,
 	): Promise<boolean> {
 		const restoredEngine = new CoverageLexicalV3Engine();
 		if (this.benchmarkPhaseTimingState != null) {
@@ -896,7 +906,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			overlayJournalStore: persistentStores.overlayJournalStore,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
 		});
-		if (!result.loaded) {
+		if (!result.loaded || isCancelled()) {
 			return false;
 		}
 		this.residentRebuildGeneration += 1;
@@ -1305,9 +1315,18 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	}
 
 	private async runPostSnapshotMaintenance(persistentStores: CoverageLexicalV3PersistentStores): Promise<void> {
+		if (this.maintenanceCancelled) return;
+		persistentStores = {
+			...persistentStores,
+			artifactStore: cachePublishedResidentShardArtifacts(persistentStores.artifactStore),
+		};
 		this.maintenanceReadEngine = this.engine.getResidentIndexView() == null ? null : this.engine.snapshotForSearch();
-		try { await this.runPostSnapshotMaintenanceInternal(persistentStores); }
-		finally { this.maintenanceReadEngine = null; }
+		try {
+			await this.runPostSnapshotMaintenanceInternal(persistentStores);
+		} finally {
+			this.compactAbort = null;
+			this.maintenanceReadEngine = null;
+		}
 	}
 
 	private async runPostSnapshotMaintenanceInternal(
@@ -1335,6 +1354,10 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			};
 			return;
 		}
+		const tokenizerConfig = { ...Tokenizer.getConfig() };
+		const compactConfig = typeof Worker === "undefined" ? undefined : Tokenizer.getWorkerConfig();
+		const compactAbort = new AbortController();
+		this.compactAbort = compactAbort;
 		const coldEvidencePublisher = this.getColdEvidencePublisher();
 		const maintenanceResult = await runCoverageLexicalV3Maintenance({
 			stores: persistentStores.productionStores,
@@ -1345,8 +1368,22 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			indexedSnapshotReader: this.getFileSnapshotStore(),
 			coldEvidencePublisher,
 			tokenizeDocumentText: (text) => this.getDocumentTerms(text),
+			compactBuildOptions: {
+				config: compactConfig,
+				jiebaBinary: Tokenizer.getWorkerBinary(),
+				signal: compactAbort.signal,
+				isCurrent: () => {
+					const current = Tokenizer.getConfig();
+					return (compactConfig == null || Tokenizer.getWorkerConfig() != null) &&
+						current.enableChinesePatch === tokenizerConfig.enableChinesePatch &&
+						current.enableStopWordsEn === tokenizerConfig.enableStopWordsEn &&
+						current.enableStopWordsZh === tokenizerConfig.enableStopWordsZh &&
+						current.stopWordsEn === tokenizerConfig.stopWordsEn &&
+						current.stopWordsZh === tokenizerConfig.stopWordsZh;
+				},
+			},
 		});
-		if (maintenanceGeneration !== this.overlayRecoveryGeneration) return;
+		if (compactAbort.signal.aborted || maintenanceGeneration !== this.overlayRecoveryGeneration) return;
 		let snapshotManifestsRemoved = 0;
 		let coldEvidenceRowsRemoved = 0;
 		let gcResult: CoverageLexicalV3StorageGcResult | null = null;
@@ -1359,8 +1396,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			await healCoverageLexicalV3SnapshotState({
 				snapshotStore: persistentStores.snapshotStore,
 			});
-			if (maintenanceGeneration !== this.overlayRecoveryGeneration) return;
-			await this.reloadRuntimeFromPersistentStores(persistentStores);
+			if (compactAbort.signal.aborted || maintenanceGeneration !== this.overlayRecoveryGeneration) return;
+			await this.reloadRuntimeFromPersistentStores(persistentStores, () => compactAbort.signal.aborted);
 		}
 		// Stop admitting old-view readers before GC; defer collection while any lease is live.
 		this.maintenanceReadEngine = null;

@@ -306,17 +306,8 @@ export type LexicalBlockEvidenceLocator = LexicalDocEvidenceLocator &
 	}>;
 
 // Row ids are the storage-layer implementation keys for shard-owned slice locators.
-export function buildLexicalDocEvidenceRowId(
-	locator: LexicalDocEvidenceLocator,
-): string {
-	return `${locator.shardId}:${locator.shardGeneration}:${locator.docRef}:${locator.generation}`;
-}
-
-export function buildLexicalBlockEvidenceRowId(
-	locator: LexicalBlockEvidenceLocator,
-): string {
-	return `${locator.shardId}:${locator.shardGeneration}:${locator.docRef}:${locator.generation}:${locator.blockOrdinal}`;
-}
+export { buildLexicalDocEvidenceRowId, buildLexicalBlockEvidenceRowId } from "./evidence-row-id";
+import { buildLexicalDocEvidenceRowId, buildLexicalBlockEvidenceRowId } from "./evidence-row-id";
 
 const ACTIVE_LEXICAL_FUZZY_RESCUE_ID = "active";
 

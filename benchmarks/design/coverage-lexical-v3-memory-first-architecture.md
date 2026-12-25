@@ -1615,3 +1615,27 @@ RSS is not real plugin steady-state memory. Stage 3 changes no production lines.
 Historical legacy-shard detection remains independently fixed at 8MiB. Full data,
 failed-fixture provenance and limitations: `tmp/stage3-threshold-ab-20261224/REPORT.md`.
 Worker migration and further lifecycle/maintenance design remain deferred.
+
+
+### 2026-12-25 轻量 Compact Worker（实现与隔离验证完成；完整延迟目标未达成）
+
+Merge、Internal、Repack 共用真实 Blob Worker，复用生产 TokenizerCore、热索引与
+三类冷证据构建函数。ChinesePatch 留存实际缓存加载的独立 jieba binary，经 Tokenizer
+传入 Worker 初始化；无内嵌 WASM、无新增分发文件或下载地址，缓存缓冲区不被 detach。
+输入分批 ACK、冷证据分批 ACK、热缓冲转移、取消、超时与主线程安全回退保留。
+
+主线程保留旧视图搜索、输入代际/invalidation/配置校验、job/journal 与原串行协议。
+ready 前取消中止，ready 后按 cold → resident → registry → committed 恢复；正常提交
+复用 temp，成功 resident 写入缓存供 reload 复用。temp 和 resident 仍按旧格式各写一次
+完整记录；本阶段不包含方案 C 的 resident-v1 引用、新身份字段或 GC 行为改动。
+C 的源码、完整补丁和测试已备份于 tmp，实验结果仅作历史证据，未部署 C 数据。
+
+生产 main.js 1,083,038 B，相对固定基线 1,024,333 B 增 58,705 B，满足 100,000 B
+增量预算。历史轻量 Edge 真 Worker 中文冷热等价与三轮真实 IDB 对照已完成；本次
+提交前隔离 production build、双类型检查与 58 suites / 480 tests 全通过；结果记录在
+`tmp/compact-worker-d-20261225/`。必要测试仅依赖跟踪文件，不依赖 dated tmp。
+
+计算转移已完成，整体最坏延迟与串行编辑等待目标仍未完成：真实 IDB 近上限
+Repack 仍出现 >400ms 停顿；方案 C 改善不稳定，故未纳入本提交。没有方案 B、
+阈值调整或编辑策略变化。D 仅在独立 tmp 副本试验，不作为本阶段已实现能力。
+未运行 Obsidian，未改根 main.js 或真实配置、笔记、数据库。

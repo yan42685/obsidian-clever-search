@@ -12,14 +12,21 @@ import { singleton } from "tsyringe";
 export class ChinesePatch {
 	private isReady = false;
 	private reportedError = false;
+	private workerBinary: ArrayBuffer | undefined;
+
+	getWorkerBinary(): ArrayBuffer | undefined {
+		return this.isReady ? this.workerBinary : undefined;
+	}
 	async initAsync() {
 		if (getInstance(OuterSetting).enableChinesePatch) {
-			const jiebaBinary = getInstance(AssetsProvider).assets.jiebaBinary;
+			const jiebaBinary = await getInstance(AssetsProvider).assets.jiebaBinary;
+			if (jiebaBinary == null) throw new Error("Missing jieba binary");
 			await init(jiebaBinary);
 			// perform an initial cut_for_search to warm up the system,
 			// as the first cut operation tends to be slow
 			cut_for_search("", false);
 			this.isReady = true;
+			this.workerBinary = new Uint8Array(jiebaBinary).buffer;
 		}
 	}
 

@@ -1214,6 +1214,7 @@ export class DataManager {
 
   onunload() {
     this.isUnloaded = true;
+    this.lexicalEngine.cancelPendingMaintenance?.();
     getInstance(FileWatcher).stop();
     this.removeInVaultSearchFlushListener();
     this.docOperationsBuffer.dispose();

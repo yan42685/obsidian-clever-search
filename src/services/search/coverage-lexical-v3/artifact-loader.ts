@@ -122,3 +122,29 @@ export function reuseResidentShardArtifacts(view: ResidentIndexView | null,
   descriptor.shardId, descriptor.artifactOwner, descriptor.generation,
  ])) ?? await loader.loadResidentShard(descriptor) };
 }
+
+/** Scoped to one maintenance pass; reuse only artifacts whose durable write succeeded. */
+export function cachePublishedResidentShardArtifacts(
+	store: CoverageLexicalV3ResidentShardArtifactStore,
+): CoverageLexicalV3ResidentShardArtifactStore {
+	const published = new Map<string, ResidentShard>();
+	const key = (descriptor: Pick<ResidentShardDescriptor, "shardId" | "artifactOwner" | "generation">) =>
+		JSON.stringify([descriptor.shardId, descriptor.artifactOwner, descriptor.generation]);
+	return {
+		loadResidentShard: async descriptor =>
+			published.get(key(descriptor)) ?? await store.loadResidentShard(descriptor),
+		publishResidentShardArtifact: async params => {
+			await store.publishResidentShardArtifact(params);
+			published.set(key(params.descriptor), params.shard);
+		},
+		removeResidentShardArtifact: async descriptor => {
+			await store.removeResidentShardArtifact(descriptor);
+			for (const [identity] of published) {
+				const [, owner, generation] = JSON.parse(identity);
+				if (owner === descriptor.artifactOwner && generation === descriptor.generation) {
+					published.delete(identity);
+				}
+			}
+		},
+	};
+}

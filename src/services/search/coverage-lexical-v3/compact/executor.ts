@@ -5,7 +5,11 @@ import type { ResidentShardDescriptor } from "../shards";
 import type { CoverageLexicalV3ProductionStores } from "../stores";
 import { planCompactMaintenanceHeal } from "./heal";
 import type { CompactJobManifest } from "./types";
-import type { CompactJobManifestStore, CompactTempArtifactStore } from "./stores";
+import type {
+	CompactJobManifestStore,
+	CompactTempArtifactStore,
+	CompactTempArtifact,
+} from "./stores";
 
 export type CompactCommitResult = Readonly<{
 	committed: boolean;
@@ -20,18 +24,34 @@ export async function commitCompactTempArtifact(params: {
 	tempArtifactStore: CompactTempArtifactStore;
 	job: CompactJobManifest;
 	outputDescriptor: ResidentShardDescriptor;
+	tempArtifact?: CompactTempArtifact;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	now?: number;
 }): Promise<CompactCommitResult> {
 	const startedAt = Date.now();
-	const tempArtifact = await params.tempArtifactStore.loadTempArtifact(params.job.jobId);
-	if (tempArtifact == null) {
+	const tempArtifact =
+		params.tempArtifact ??
+		(await params.tempArtifactStore.loadTempArtifact(params.job.jobId));
+	if (
+		tempArtifact == null ||
+		tempArtifact.jobId !== params.job.jobId ||
+		tempArtifact.outputShardId !== params.job.outputShardId ||
+		tempArtifact.shard.shardId !== params.outputDescriptor.shardId ||
+		tempArtifact.shard.generation !== params.outputDescriptor.generation
+	) {
 		const failedJob = updateJob(params.job, "failed", params.now);
 		await params.jobStore.saveJob(failedJob);
-		return { committed: false, job: failedJob, commitMs: Date.now() - startedAt };
+		return {
+			committed: false,
+			job: failedJob,
+			commitMs: Date.now() - startedAt,
+		};
 	}
 	await yieldToSearch();
-	await publishTempArtifactColdEvidence(params.coldEvidencePublisher, tempArtifact);
+	await publishTempArtifactColdEvidence(
+		params.coldEvidencePublisher,
+		tempArtifact,
+	);
 	await yieldToSearch();
 	await params.residentShardArtifactStore.publishResidentShardArtifact({
 		descriptor: params.outputDescriptor,
@@ -55,7 +75,11 @@ export async function commitCompactTempArtifact(params: {
 		commitMs: Date.now() - startedAt,
 	});
 	await params.jobStore.saveJob(committedJob);
-	return { committed: true, job: committedJob, commitMs: Date.now() - startedAt };
+	return {
+		committed: true,
+		job: committedJob,
+		commitMs: Date.now() - startedAt,
+	};
 }
 
 export async function runCompactGc(params: {
@@ -67,7 +91,9 @@ export async function runCompactGc(params: {
 }): Promise<void> {
 	const registry = await params.stores.shardRegistry.loadRegistry();
 	const garbage = registry.filter(
-		(shard) => shard.state === "garbage" && params.job.inputShardIds.includes(shard.shardId),
+		(shard) =>
+			shard.state === "garbage" &&
+			params.job.inputShardIds.includes(shard.shardId),
 	);
 	for (const shard of garbage) {
 		await params.residentShardArtifactStore.removeResidentShardArtifact(shard);
@@ -87,7 +113,7 @@ export async function runCompactMaintenanceHeal(params: {
 	residentShardArtifactStore: CoverageLexicalV3ResidentShardArtifactStore;
 	jobStore: CompactJobManifestStore;
 	tempArtifactStore: CompactTempArtifactStore;
-	outputDescriptorsByJobId: ReadonlyMap<string, ResidentShardDescriptor>;
+	outputDescriptorsByJobId?: ReadonlyMap<string, ResidentShardDescriptor>;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	now?: number;
 }): Promise<readonly CompactMaintenanceExecutorResult[]> {
@@ -101,20 +127,33 @@ export async function runCompactMaintenanceHeal(params: {
 			await params.jobStore.saveJob(updateJob(job, "aborted", params.now));
 			results.push({ action: "aborted", jobId: job.jobId });
 		} else if (action.type === "complete_commit") {
-			const outputDescriptor = params.outputDescriptorsByJobId.get(job.jobId);
-			if (outputDescriptor == null) {
-				if (compactOutputAlreadyVisible(job, registry)) {
-					await markCompactInputsGarbage(params.stores, job);
-					await params.jobStore.saveJob(updateJob(job, "committed", params.now));
-					results.push({ action: "committed", jobId: job.jobId });
-					continue;
-				}
+			if (compactOutputAlreadyVisible(job, registry)) {
+				await markCompactInputsGarbage(params.stores, job);
+				await params.jobStore.saveJob(updateJob(job, "committed", params.now));
+				results.push({ action: "committed", jobId: job.jobId });
+				continue;
+			}
+			const tempArtifact = await params.tempArtifactStore.loadTempArtifact(
+				job.jobId,
+			);
+			const outputDescriptor =
+				params.outputDescriptorsByJobId?.get(job.jobId) ??
+				tempArtifact?.outputDescriptor;
+			if (outputDescriptor == null || tempArtifact == null) {
 				await params.jobStore.saveJob(updateJob(job, "failed", params.now));
 				results.push({ action: "retry_later", jobId: job.jobId });
 				continue;
 			}
-			await commitCompactTempArtifact({ ...params, job, outputDescriptor });
-			results.push({ action: "committed", jobId: job.jobId });
+			const result = await commitCompactTempArtifact({
+				...params,
+				job,
+				outputDescriptor,
+				tempArtifact,
+			});
+			results.push({
+				action: result.committed ? "committed" : "retry_later",
+				jobId: job.jobId,
+			});
 		} else if (action.type === "resume_gc") {
 			await runCompactGc({ ...params, job });
 			results.push({ action: "gc", jobId: job.jobId });
@@ -145,28 +184,35 @@ function compactOutputAlreadyVisible(
 	return registry.some(
 		(shard) =>
 			shard.shardId === job.outputShardId &&
-			(shard.state === "active" || shard.state === "sealing" || shard.state === "sealed"),
+			(shard.state === "active" ||
+				shard.state === "sealing" ||
+				shard.state === "sealed"),
 	);
 }
 
 async function publishTempArtifactColdEvidence(
 	publisher: ActiveShardColdEvidencePublisher | undefined,
-	tempArtifact: NonNullable<Awaited<ReturnType<CompactTempArtifactStore["loadTempArtifact"]>>>,
+	tempArtifact: NonNullable<
+		Awaited<ReturnType<CompactTempArtifactStore["loadTempArtifact"]>>
+	>,
 ): Promise<void> {
 	if (publisher == null) {
 		return;
 	}
-	await Promise.all([
-		(tempArtifact.bodyEvidenceRows?.length ?? 0) > 0
-			? publisher.publishBodyEvidence?.(tempArtifact.bodyEvidenceRows ?? []) ?? Promise.resolve()
-			: Promise.resolve(),
-		(tempArtifact.hanDocEvidenceRows?.length ?? 0) > 0
-			? publisher.publishHanDocEvidence?.(tempArtifact.hanDocEvidenceRows ?? []) ?? Promise.resolve()
-			: Promise.resolve(),
-		(tempArtifact.hanBodyEvidenceRows?.length ?? 0) > 0
-			? publisher.publishHanBodyEvidence?.(tempArtifact.hanBodyEvidenceRows ?? []) ?? Promise.resolve()
-			: Promise.resolve(),
-	]);
+	for (const [rows, publish] of [
+		[tempArtifact.bodyEvidenceRows, publisher.publishBodyEvidence],
+		[tempArtifact.hanDocEvidenceRows, publisher.publishHanDocEvidence],
+		[tempArtifact.hanBodyEvidenceRows, publisher.publishHanBodyEvidence],
+	] as const) {
+		if (publish == null || rows == null) continue;
+		for (let offset = 0; offset < rows.length; offset += 64) {
+			await (publish as (rows: readonly unknown[]) => Promise<void>).call(
+				publisher,
+				rows.slice(offset, offset + 64),
+			);
+			await yieldToSearch();
+		}
+	}
 }
 
 function updateJob(

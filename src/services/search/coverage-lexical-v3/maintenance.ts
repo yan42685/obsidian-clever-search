@@ -1,5 +1,8 @@
 import { yieldToSearch } from "./yield-to-search";
-import { withMeasuredContentSize, estimateDocumentSourceBytes } from "./append-planner";
+import {
+	withMeasuredContentSize,
+	estimateDocumentSourceBytes,
+} from "./append-planner";
 import type { IndexedDocument } from "src/globals/search-types";
 import { buildIndexedSnapshotRequestKey } from "src/services/search/shared/file-snapshot-store";
 import {
@@ -12,12 +15,12 @@ import {
 	planActiveOverlayFold,
 	runActiveOverlayFoldMaintenanceJob,
 } from "./active-overlay-fold";
-import {
-	buildShardColdEvidenceRows,
-	type ActiveShardColdEvidencePublisher,
-} from "./active-shard-publisher";
+import type { ActiveShardColdEvidencePublisher } from "./active-shard-publisher";
 import type { CoverageLexicalV3ResidentShardArtifactStore } from "./artifact-loader";
-import { buildResidentHotBaseArtifactsCooperatively } from "./build";
+import {
+	buildCompactArtifacts,
+	type CompactBuildOptions,
+} from "./compact/build-client";
 import {
 	chooseNextCompactPlan,
 	commitCompactTempArtifact,
@@ -25,19 +28,25 @@ import {
 	type CompactJobManifest,
 	type CompactJobManifestStore,
 	type CompactTempArtifactStore,
+	type CompactTempArtifact,
 } from "./compact";
 import type { ResidentShard } from "./layout/types";
 import type { V3DocumentTokenizer } from "./query";
 import { getDocPath } from "./recall";
 import { buildShardInvalidationKey } from "./invalidation";
-import { COMPACT_MAX_INPUT_SOURCE_BYTES, isReadableShardState, type ResidentShardDescriptor } from "./shards";
+import {
+	COMPACT_MAX_INPUT_SOURCE_BYTES,
+	isReadableShardState,
+	type ResidentShardDescriptor,
+} from "./shards";
 import {
 	reconcileShardInvalidationStaleStats,
 	type CoverageLexicalV3ProductionStores,
 } from "./stores";
 
 export const DEFAULT_ACTIVE_OVERLAY_FOLD_ENTRY_THRESHOLD = 64;
-export const DEFAULT_ACTIVE_OVERLAY_FOLD_SOURCE_BYTES_THRESHOLD = 4 * 1024 * 1024;
+export const DEFAULT_ACTIVE_OVERLAY_FOLD_SOURCE_BYTES_THRESHOLD =
+	4 * 1024 * 1024;
 
 export type CoverageLexicalV3MaintenanceResult = Readonly<{
 	stateChanged: boolean;
@@ -55,12 +64,15 @@ export type CoverageLexicalV3MaintenanceResult = Readonly<{
 export async function runCoverageLexicalV3Maintenance(params: {
 	stores: CoverageLexicalV3ProductionStores;
 	residentShardArtifactStore: CoverageLexicalV3ResidentShardArtifactStore;
-	overlayJournalStore: Parameters<typeof planActiveOverlayFold>[0]["overlayJournalStore"];
+	overlayJournalStore: Parameters<
+		typeof planActiveOverlayFold
+	>[0]["overlayJournalStore"];
 	compactJobStore?: CompactJobManifestStore;
 	compactTempArtifactStore?: CompactTempArtifactStore;
 	indexedSnapshotReader: ActiveShardIndexedSnapshotReader;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	tokenizeDocumentText?: V3DocumentTokenizer;
+	compactBuildOptions?: CompactBuildOptions;
 	now?: number;
 	overlayFoldEntryThreshold?: number;
 	overlayFoldSourceBytesThreshold?: number;
@@ -72,23 +84,24 @@ export async function runCoverageLexicalV3Maintenance(params: {
 	let compactJobsHealed = 0;
 	let compactJobsStarted = 0;
 
-	if (params.compactJobStore != null && params.compactTempArtifactStore != null) {
+	if (
+		params.compactJobStore != null &&
+		params.compactTempArtifactStore != null
+	) {
 		const compactHealStartedAt = Date.now();
-		const outputDescriptorsByJobId = await buildCompactOutputDescriptorsByJobId({
-			compactJobStore: params.compactJobStore,
-			compactTempArtifactStore: params.compactTempArtifactStore,
-		});
+
 		const results = await runCompactMaintenanceHeal({
 			stores: params.stores,
 			residentShardArtifactStore: params.residentShardArtifactStore,
 			jobStore: params.compactJobStore,
 			tempArtifactStore: params.compactTempArtifactStore,
-			outputDescriptorsByJobId,
 			coldEvidencePublisher: params.coldEvidencePublisher,
 			now,
 		});
 		compactMs += Math.max(0, Date.now() - compactHealStartedAt);
-		compactJobsHealed += results.filter((result) => result.action !== "retry_later").length;
+		compactJobsHealed += results.filter(
+			(result) => result.action !== "retry_later",
+		).length;
 		stateChanged ||= results.some((result) => result.action !== "retry_later");
 	}
 
@@ -100,33 +113,37 @@ export async function runCoverageLexicalV3Maintenance(params: {
 		});
 		if (
 			foldPlan.overlayEntryCount >=
-				(params.overlayFoldEntryThreshold ?? DEFAULT_ACTIVE_OVERLAY_FOLD_ENTRY_THRESHOLD) ||
+				(params.overlayFoldEntryThreshold ??
+					DEFAULT_ACTIVE_OVERLAY_FOLD_ENTRY_THRESHOLD) ||
 			foldPlan.overlaySourceBytes >=
 				(params.overlayFoldSourceBytesThreshold ??
 					DEFAULT_ACTIVE_OVERLAY_FOLD_SOURCE_BYTES_THRESHOLD)
 		) {
 			const foldStartedAt = Date.now();
 			const result = await runActiveOverlayFoldMaintenanceJob({
-					stores: params.stores,
-					residentShardArtifactStore: params.residentShardArtifactStore,
-					overlayJournalStore: params.overlayJournalStore,
-					activeShard,
-					indexedSnapshotReader: params.indexedSnapshotReader,
-					tokenizeDocumentText: params.tokenizeDocumentText,
-					coldEvidencePublisher: params.coldEvidencePublisher,
-					now,
-				}).catch((error) => {
-					if (isMissingActiveDocumentSourceError(error)) {
-						return null;
-					}
-					throw error;
-				});
+				stores: params.stores,
+				residentShardArtifactStore: params.residentShardArtifactStore,
+				overlayJournalStore: params.overlayJournalStore,
+				activeShard,
+				indexedSnapshotReader: params.indexedSnapshotReader,
+				tokenizeDocumentText: params.tokenizeDocumentText,
+				coldEvidencePublisher: params.coldEvidencePublisher,
+				now,
+			}).catch((error) => {
+				if (isMissingActiveDocumentSourceError(error)) {
+					return null;
+				}
+				throw error;
+			});
 			foldMs += Math.max(0, Date.now() - foldStartedAt);
 			stateChanged ||= result != null;
 		}
 	}
 
-	if (params.compactJobStore != null && params.compactTempArtifactStore != null) {
+	if (
+		params.compactJobStore != null &&
+		params.compactTempArtifactStore != null
+	) {
 		const compactStartedAt = Date.now();
 		const compacted = await maybeRunOneCompactJob({
 			stores: params.stores,
@@ -136,6 +153,7 @@ export async function runCoverageLexicalV3Maintenance(params: {
 			indexedSnapshotReader: params.indexedSnapshotReader,
 			coldEvidencePublisher: params.coldEvidencePublisher,
 			tokenizeDocumentText: params.tokenizeDocumentText,
+			compactBuildOptions: params.compactBuildOptions,
 			now,
 		});
 		compactMs += Math.max(0, Date.now() - compactStartedAt);
@@ -167,8 +185,10 @@ async function maybeRunOneCompactJob(params: {
 	indexedSnapshotReader: ActiveShardIndexedSnapshotReader;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
 	tokenizeDocumentText?: V3DocumentTokenizer;
+	compactBuildOptions?: CompactBuildOptions;
 	now: number;
 }): Promise<boolean> {
+	checkCompactCancelled(params.compactBuildOptions);
 	const invalidations = await params.stores.invalidations.loadInvalidations();
 	await reconcileShardInvalidationStaleStats({
 		stores: params.stores,
@@ -180,28 +200,33 @@ async function maybeRunOneCompactJob(params: {
 		return false;
 	}
 	const inputShards = plan.inputShardIds
-		.map((shardId) => registry.find((descriptor) => descriptor.shardId === shardId))
-		.filter((descriptor): descriptor is ResidentShardDescriptor => descriptor != null);
+		.map((shardId) =>
+			registry.find((descriptor) => descriptor.shardId === shardId),
+		)
+		.filter(
+			(descriptor): descriptor is ResidentShardDescriptor => descriptor != null,
+		);
 	if (inputShards.length !== plan.inputShardIds.length) {
 		return false;
 	}
 	const documents = await loadLiveDocumentsForShards({
-			shards: inputShards,
-			invalidations,
-			residentShardArtifactStore: params.residentShardArtifactStore,
-			indexedSnapshotReader: params.indexedSnapshotReader,
-		}).catch((error) => {
-			if (
-				error instanceof MissingIndexedTextSnapshotsError ||
-				error instanceof MissingResidentShardArtifactsError
-			) {
-				return null;
-			}
-			throw error;
-		});
+		shards: inputShards,
+		invalidations,
+		residentShardArtifactStore: params.residentShardArtifactStore,
+		indexedSnapshotReader: params.indexedSnapshotReader,
+	}).catch((error) => {
+		if (
+			error instanceof MissingIndexedTextSnapshotsError ||
+			error instanceof MissingResidentShardArtifactsError
+		) {
+			return null;
+		}
+		throw error;
+	});
 	if (documents == null) {
 		return false;
 	}
+	checkCompactCancelled(params.compactBuildOptions);
 	if (documents.length === 0) {
 		await markCompactInputsGarbage({
 			stores: params.stores,
@@ -211,7 +236,10 @@ async function maybeRunOneCompactJob(params: {
 	}
 	// Legacy descriptors may underestimate UTF8. Check materialized live source
 	// before tokenization rather than starting an unbounded automatic build.
-	if (documents.reduce((sum, doc) => sum + estimateDocumentSourceBytes(doc), 0) > COMPACT_MAX_INPUT_SOURCE_BYTES) {
+	if (
+		documents.reduce((sum, doc) => sum + estimateDocumentSourceBytes(doc), 0) >
+		COMPACT_MAX_INPUT_SOURCE_BYTES
+	) {
 		return false;
 	}
 
@@ -226,7 +254,10 @@ async function maybeRunOneCompactJob(params: {
 		shardId: outputShardId,
 		generation: 1,
 		state: "sealed",
-		sourceBytes: documents.reduce((sum, document) => sum + estimateDocumentSourceBytes(document), 0),
+		sourceBytes: documents.reduce(
+			(sum, document) => sum + estimateDocumentSourceBytes(document),
+			0,
+		),
 		docCount: documents.length,
 		createdOrder: Math.min(...inputShards.map((shard) => shard.createdOrder)),
 		artifactOwner: outputShardId,
@@ -241,39 +272,123 @@ async function maybeRunOneCompactJob(params: {
 		updatedAt: params.now,
 	};
 	await params.compactJobStore.saveJob(job);
-	const artifacts = await buildResidentHotBaseArtifactsCooperatively(documents, params.tokenizeDocumentText);
-	const coldRows = buildShardColdEvidenceRows(artifacts, outputDescriptor);
-	await params.compactTempArtifactStore.saveTempArtifact({
-		jobId: job.jobId,
-		outputShardId,
-		outputDescriptor,
-		shard: {
-			shardId: outputShardId,
-			generation: outputDescriptor.generation,
-			base: {
-				...artifacts.base,
-				fuzzyRescue: artifacts.fuzzyRescueIndex,
+	// Until ready_to_commit is durable, cancellation leaves only discardable output.
+	let ready = false;
+	try {
+		const artifacts = await buildCompactArtifacts(
+			documents,
+			outputDescriptor,
+			params.tokenizeDocumentText,
+			params.compactBuildOptions,
+		);
+		const tempArtifact: CompactTempArtifact = {
+			jobId: job.jobId,
+			outputShardId,
+			outputDescriptor,
+			shard: {
+				shardId: outputShardId,
+				generation: outputDescriptor.generation,
+				base: { ...artifacts.base, fuzzyRescue: artifacts.fuzzyRescueIndex },
 			},
-		},
-		bodyEvidenceRows: coldRows.bodyEvidenceRows,
-		hanDocEvidenceRows: coldRows.hanDocEvidenceRows,
-		hanBodyEvidenceRows: coldRows.hanBodyEvidenceRows,
-		createdAt: params.now,
-	});
-	await yieldToSearch();
-	const readyJob = { ...job, status: "ready_to_commit" as const, updatedAt: params.now };
-	await params.compactJobStore.saveJob(readyJob);
-	await commitCompactTempArtifact({
-		stores: params.stores,
-		residentShardArtifactStore: params.residentShardArtifactStore,
-		jobStore: params.compactJobStore,
-		tempArtifactStore: params.compactTempArtifactStore,
-		job: readyJob,
-		outputDescriptor,
-		coldEvidencePublisher: params.coldEvidencePublisher,
-		now: params.now,
-	});
-	return true;
+			bodyEvidenceRows: artifacts.bodyEvidenceRows,
+			hanDocEvidenceRows: artifacts.hanDocEvidenceRows,
+			hanBodyEvidenceRows: artifacts.hanBodyEvidenceRows,
+			createdAt: params.now,
+		};
+		checkCompactCancelled(params.compactBuildOptions);
+		await params.compactTempArtifactStore.saveTempArtifact(tempArtifact);
+		await yieldToSearch();
+		checkCompactCancelled(params.compactBuildOptions);
+		// The edit queue remains serialized on the host. Reject a changed input view
+		// anyway, before writing the durable intent that recovery is allowed to finish.
+		const currentRegistry = await params.stores.shardRegistry.loadRegistry();
+		const currentInvalidations =
+			await params.stores.invalidations.loadInvalidations();
+		if (
+			!compactInputsMatch(inputShards, currentRegistry) ||
+			compactInvalidationKeys(inputShards, invalidations) !==
+				compactInvalidationKeys(inputShards, currentInvalidations)
+		) {
+			throw new Error("Compact inputs changed before commit");
+		}
+		checkCompactCancelled(params.compactBuildOptions);
+		const readyJob = {
+			...job,
+			status: "ready_to_commit" as const,
+			updatedAt: params.now,
+		};
+		await params.compactJobStore.saveJob(readyJob);
+		ready = true;
+		// Durable intent is the commit boundary. Once crossed, finish the original
+		// cold -> resident -> registry -> committed order, including during unload.
+		const committed = await commitCompactTempArtifact({
+			stores: params.stores,
+			residentShardArtifactStore: params.residentShardArtifactStore,
+			jobStore: params.compactJobStore,
+			tempArtifactStore: params.compactTempArtifactStore,
+			tempArtifact,
+			job: readyJob,
+			outputDescriptor,
+			coldEvidencePublisher: params.coldEvidencePublisher,
+			now: params.now,
+		});
+		return committed.committed;
+	} catch (error) {
+		if (!ready) {
+			// Save abort first; a crash while deleting the temp cannot resurrect intent.
+			await params.compactJobStore.saveJob({
+				...job,
+				status: "aborted",
+				updatedAt: Date.now(),
+			});
+			await params.compactTempArtifactStore.removeTempArtifact(job.jobId);
+		}
+		throw error;
+	}
+}
+
+function checkCompactCancelled(options?: CompactBuildOptions): void {
+	if (options?.signal?.aborted) throw new Error("Compact cancelled");
+	if (options?.isCurrent?.() === false)
+		throw new Error("Compact configuration changed");
+}
+
+function compactInputsMatch(
+	inputs: readonly ResidentShardDescriptor[],
+	registry: readonly ResidentShardDescriptor[],
+): boolean {
+	return inputs.every((input) =>
+		registry.some(
+			(current) =>
+				current.shardId === input.shardId &&
+				current.generation === input.generation &&
+				current.artifactOwner === input.artifactOwner &&
+				current.state === "sealed" &&
+				current.docCount === input.docCount &&
+				current.sourceBytes === input.sourceBytes,
+		),
+	);
+}
+
+function compactInvalidationKeys(
+	inputs: readonly ResidentShardDescriptor[],
+	invalidations: readonly {
+		shardId: string;
+		shardGeneration: number;
+		docRef: number;
+		docGeneration: number;
+	}[],
+): string {
+	const ids = new Set(inputs.map((input) => input.shardId));
+	return [
+		...new Set(
+			invalidations
+				.filter((entry) => ids.has(entry.shardId))
+				.map(buildShardInvalidationKey),
+		),
+	]
+		.sort()
+		.join("|");
 }
 
 async function allocateCompactJobIds(params: {
@@ -295,7 +410,10 @@ async function allocateCompactJobIds(params: {
 		if (
 			!usedShardIds.has(outputShardId) &&
 			!usedJobIds.has(jobId) &&
-			!(await compactArtifactExists(params.residentShardArtifactStore, outputShardId))
+			!(await compactArtifactExists(
+				params.residentShardArtifactStore,
+				outputShardId,
+			))
 		) {
 			return { jobId, outputShardId };
 		}
@@ -331,21 +449,6 @@ async function markCompactInputsGarbage(params: {
 	);
 }
 
-async function buildCompactOutputDescriptorsByJobId(params: {
-	compactJobStore: CompactJobManifestStore;
-	compactTempArtifactStore: CompactTempArtifactStore;
-}): Promise<ReadonlyMap<string, ResidentShardDescriptor>> {
-	const descriptors = new Map<string, ResidentShardDescriptor>();
-	for (const job of await params.compactJobStore.loadJobs()) {
-		const tempArtifact = await params.compactTempArtifactStore.loadTempArtifact(job.jobId);
-		if (tempArtifact == null) {
-			continue;
-		}
-		descriptors.set(job.jobId, tempArtifact.outputDescriptor);
-	}
-	return descriptors;
-}
-
 async function loadCurrentActiveShard(
 	stores: CoverageLexicalV3ProductionStores,
 ): Promise<ResidentShardDescriptor | null> {
@@ -369,12 +472,17 @@ async function loadLiveDocumentsForShards(params: {
 	indexedSnapshotReader: ActiveShardIndexedSnapshotReader;
 }): Promise<readonly IndexedDocument[]> {
 	const documents: IndexedDocument[] = [];
-	const missingRefs: Array<{ path: string; generation: number; docRef: number }> = [];
+	const missingRefs: Array<{
+		path: string;
+		generation: number;
+		docRef: number;
+	}> = [];
 	const invalidatedKeys = new Set(
 		params.invalidations.map((entry) => buildShardInvalidationKey(entry)),
 	);
 	for (const descriptor of params.shards) {
-		const shard = await params.residentShardArtifactStore.loadResidentShard(descriptor);
+		const shard =
+			await params.residentShardArtifactStore.loadResidentShard(descriptor);
 		if (shard == null) {
 			throw new MissingResidentShardArtifactsError([
 				{
@@ -385,30 +493,36 @@ async function loadLiveDocumentsForShards(params: {
 			]);
 		}
 		const refs = extractLiveDocumentRefs(shard, invalidatedKeys);
-		const [textsByPath, metadataByPath] = await Promise.all([
-			params.indexedSnapshotReader.readIndexedTextSnapshots(refs),
-			params.indexedSnapshotReader.readIndexedMetadata(refs),
-		]);
-		for (const ref of refs) {
-			const requestKey = buildIndexedSnapshotRequestKey(ref);
-			const text = textsByPath.get(requestKey);
-			if (text == null) {
-				missingRefs.push(ref);
-				continue;
-			}
-			const metadata = metadataByPath.get(requestKey);
-			documents.push(withMeasuredContentSize({
-				docRef: ref.docRef,
-				path: ref.path,
-				generation: ref.generation,
+		for (let offset = 0; offset < refs.length; offset += 64) {
+			const batchRefs = refs.slice(offset, offset + 64);
+			const [textsByPath, metadataByPath] = await Promise.all([
+				params.indexedSnapshotReader.readIndexedTextSnapshots(batchRefs),
+				params.indexedSnapshotReader.readIndexedMetadata(batchRefs),
+			]);
+			for (const ref of batchRefs) {
+				const requestKey = buildIndexedSnapshotRequestKey(ref);
+				const text = textsByPath.get(requestKey);
+				if (text == null) {
+					missingRefs.push(ref);
+					continue;
+				}
+				const metadata = metadataByPath.get(requestKey);
+				documents.push(
+					withMeasuredContentSize({
+						docRef: ref.docRef,
+						path: ref.path,
+						generation: ref.generation,
 
-				basename: basenameOfPath(ref.path),
-				folder: folderOfPath(ref.path),
-				content: text.text,
-				aliases: metadata?.aliasesText ?? "",
-				tags: metadata?.tagsText ?? "",
-				headings: metadata?.headingsText ?? "",
-			}));
+						basename: basenameOfPath(ref.path),
+						folder: folderOfPath(ref.path),
+						content: text.text,
+						aliases: metadata?.aliasesText ?? "",
+						tags: metadata?.tagsText ?? "",
+						headings: metadata?.headingsText ?? "",
+					}),
+				);
+			}
+			await yieldToSearch();
 		}
 	}
 	if (missingRefs.length > 0) {

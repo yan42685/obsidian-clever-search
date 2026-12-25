@@ -525,3 +525,76 @@ describe("coverage lexical v3 maintenance coordinator", () => {
 		expect(await artifacts.loadResidentShard(outputDescriptor)).toBeDefined();
 	});
 });
+
+async function compactFixture() {
+ const inputs = [descriptor("sealed-1", 1), descriptor("sealed-2", 2)];
+ const stores = createMemoryCoverageLexicalV3ProductionStores({ registry: inputs });
+ const artifactStore = createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable<CoverageLexicalV3ResidentShardArtifactRow, string>(row => row.id));
+ const documents = [doc("one.md", "one cache target", 1), doc("two.md", "two target", 2)];
+ for (let index = 0; index < inputs.length; index++) await artifactStore.publishResidentShardArtifact({ descriptor: inputs[index], shard: residentShard(inputs[index].shardId, [documents[index]]), createdAt: 1 });
+ const jobStore = new MemoryCompactJobManifestStore();
+ const tempStore = new MemoryCompactTempArtifactStore();
+ return { inputs, stores, artifactStore, jobStore, tempStore, params: {
+  stores, residentShardArtifactStore: artifactStore, compactJobStore: jobStore, compactTempArtifactStore: tempStore,
+  overlayJournalStore: new MemoryActiveOverlayJournalStore(), indexedSnapshotReader: indexedSnapshotReader(documents), now: 100,
+ } };
+}
+
+test("normal compact commit reuses the materialized temp without a storage read", async () => {
+ const fixture = await compactFixture();
+ const load = jest.spyOn(fixture.tempStore, "loadTempArtifact");
+ await runCoverageLexicalV3Maintenance(fixture.params);
+ expect(load).not.toHaveBeenCalled();
+ expect((await fixture.jobStore.loadJobs())[0].status).toBe("committed");
+});
+
+test.each(["cancel", "version", "invalidation", "configuration"])("%s before durable intent aborts without publishing and cannot be resurrected by heal", async kind => {
+ const fixture = await compactFixture();
+ const controller = new AbortController();
+ let current = true;
+ const save = fixture.tempStore.saveTempArtifact.bind(fixture.tempStore);
+ jest.spyOn(fixture.tempStore, "saveTempArtifact").mockImplementation(async artifact => {
+  await save(artifact);
+  if (kind === "cancel") controller.abort();
+  if (kind === "configuration") current = false;
+  if (kind === "version") await fixture.stores.shardRegistry.updateShard({ ...fixture.inputs[0], generation: 2 });
+  if (kind === "invalidation") await fixture.stores.invalidations.appendInvalidations([{ shardId: "sealed-1", shardGeneration: 1, docRef: 1, docGeneration: 1, reason: "deleted", createdAt: 101 }]);
+ });
+ const publish = jest.spyOn(fixture.artifactStore, "publishResidentShardArtifact");
+ await expect(runCoverageLexicalV3Maintenance({ ...fixture.params, compactBuildOptions: { signal: controller.signal, isCurrent: () => current } })).rejects.toThrow(/Compact/);
+ expect(publish).not.toHaveBeenCalled();
+ expect((await fixture.jobStore.loadJobs())[0].status).toBe("aborted");
+ expect(await fixture.tempStore.loadTempArtifact("compact-100")).toBeUndefined();
+ // Recovery of this aborted job must not publish, even after cancellation ends.
+ const { runCompactMaintenanceHeal } = require("src/services/search/coverage-lexical-v3/compact");
+ await runCompactMaintenanceHeal({ stores: fixture.stores, residentShardArtifactStore: fixture.artifactStore, jobStore: fixture.jobStore, tempArtifactStore: fixture.tempStore });
+ expect(publish).not.toHaveBeenCalled();
+});
+
+test("cancellation after durable intent completes the original commit exactly once", async () => {
+ const fixture = await compactFixture();
+ const controller = new AbortController();
+ const save = fixture.jobStore.saveJob.bind(fixture.jobStore);
+ jest.spyOn(fixture.jobStore, "saveJob").mockImplementation(async job => {
+  await save(job);
+  if (job.status === "ready_to_commit") controller.abort();
+ });
+ const publish = jest.spyOn(fixture.artifactStore, "publishResidentShardArtifact");
+ await runCoverageLexicalV3Maintenance({ ...fixture.params, compactBuildOptions: { signal: controller.signal } });
+ expect(publish).toHaveBeenCalledTimes(1);
+ expect((await fixture.jobStore.loadJobs())[0].status).toBe("committed");
+});
+
+test("commit failure preserves ready intent, and recovery loads the temp once then completes", async () => {
+ const fixture = await compactFixture();
+ const publish = jest.spyOn(fixture.artifactStore, "publishResidentShardArtifact");
+ publish.mockRejectedValueOnce(new Error("disk interrupted"));
+ await expect(runCoverageLexicalV3Maintenance(fixture.params)).rejects.toThrow("disk interrupted");
+ expect((await fixture.jobStore.loadJobs())[0].status).toBe("ready_to_commit");
+ const load = jest.spyOn(fixture.tempStore, "loadTempArtifact");
+ const { runCompactMaintenanceHeal } = require("src/services/search/coverage-lexical-v3/compact");
+ await runCompactMaintenanceHeal({ stores: fixture.stores, residentShardArtifactStore: fixture.artifactStore, jobStore: fixture.jobStore, tempArtifactStore: fixture.tempStore });
+ expect(load).toHaveBeenCalledTimes(1);
+ expect((await fixture.jobStore.loadJobs())[0].status).toBe("committed");
+ expect(publish).toHaveBeenCalledTimes(2);
+});

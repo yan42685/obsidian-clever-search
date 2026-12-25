@@ -1,3 +1,4 @@
+/** Legacy metadata-only contract harness. Production indexing uses build-client/build-worker. */
 import { runCompactCompute } from "./compute";
 import type { CompactWorkerRequest, CompactWorkerResponse } from "./types";
 
