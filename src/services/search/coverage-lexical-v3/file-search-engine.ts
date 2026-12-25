@@ -1448,6 +1448,8 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		if (persistentStores.storageGcTables != null && this.activeSearchReaders === 0) {
 			gcResult = await runCoverageLexicalV3StorageGc({
 				tables: persistentStores.storageGcTables,
+				residentIndexView: this.engine.getResidentIndexView(),
+				isCurrent: () => !compactAbort.signal.aborted && maintenanceGeneration === this.overlayRecoveryGeneration,
 				maxRowsToDelete: 256,
 			});
 			snapshotManifestsRemoved = gcResult.snapshotManifestsRemoved;

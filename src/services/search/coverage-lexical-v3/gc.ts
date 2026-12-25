@@ -5,6 +5,8 @@ import type {
 	LexicalHanBodyEvidenceRow,
 	LexicalHanDocEvidenceRow,
 } from "src/services/database/database";
+import type { ResidentBase, ResidentIndexView } from "./layout/types";
+import { yieldToSearch } from "./yield-to-search";
 import type { ActiveOverlayJournalRow } from "./active-overlay-journal";
 import { buildOverlayColdEvidenceShardId, buildOverlayShardId } from "./active-overlay-journal";
 import type { CoverageLexicalV3ResidentShardArtifactRow } from "./artifact-loader";
@@ -19,8 +21,16 @@ import type {
 	CoverageLexicalV3ShardRegistryRow,
 } from "./stores";
 
+type GcKeyPage = Readonly<{
+	limit: (count: number) => GcKeyPage;
+	primaryKeys: () => Promise<string[]>;
+}>;
+
 type GcTable<Row extends Record<string, unknown>, Key extends string> = Readonly<{
 	toArray: () => Promise<Row[]>;
+	get?: (key: Key) => Promise<Row | undefined>;
+	orderBy?: (index: string) => GcKeyPage;
+	where?: (index: string) => Readonly<{ above: (key: string) => GcKeyPage }>;
 	delete: (key: Key) => Promise<unknown>;
 }>;
 
@@ -51,6 +61,9 @@ export type CoverageLexicalV3StorageGcResult = Readonly<{
 export async function runCoverageLexicalV3StorageGc(params: {
 	tables: CoverageLexicalV3StorageGcTables;
 	maxRowsToDelete?: number;
+	/** The already loaded immutable view; old databases need no metadata migration. */
+	residentIndexView?: ResidentIndexView | null;
+	isCurrent?: () => boolean;
 }): Promise<CoverageLexicalV3StorageGcResult> {
 	const startedAt = Date.now();
 	const maxRowsToDelete = params.maxRowsToDelete ?? 256;
@@ -62,7 +75,7 @@ export async function runCoverageLexicalV3StorageGc(params: {
 	): Promise<number> => {
 		let deleted = 0;
 		for (const row of rows) {
-			if (remainingDeletes <= 0) {
+			if (remainingDeletes <= 0 || params.isCurrent?.() === false) {
 				break;
 			}
 			await table.delete(keyOf(row));
@@ -73,27 +86,17 @@ export async function runCoverageLexicalV3StorageGc(params: {
 	};
 
 	const [
-		artifactRows,
 		snapshotManifests,
 		registryRows,
 		overlayRows,
 		invalidationRows,
 		compactJobs,
-		compactTempArtifacts,
-		bodyEvidenceRows,
-		hanDocEvidenceRows,
-		hanBodyEvidenceRows,
 	] = await Promise.all([
-		params.tables.residentShardArtifacts.toArray(),
 		params.tables.snapshotManifests.toArray(),
 		params.tables.shardRegistry.toArray(),
 		params.tables.activeOverlayJournal.toArray(),
 		params.tables.invalidations.toArray(),
 		params.tables.compactJobs.toArray(),
-		params.tables.compactTempArtifacts.toArray(),
-		params.tables.lexicalBodyEvidence?.toArray() ?? Promise.resolve([]),
-		params.tables.lexicalHanDocEvidence?.toArray() ?? Promise.resolve([]),
-		params.tables.lexicalHanBodyEvidence?.toArray() ?? Promise.resolve([]),
 	]);
 
 	const latestCommitted = latestCommittedSnapshot(snapshotManifests);
@@ -159,19 +162,28 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		...readableShardKeys,
 		...overlayShardKeys,
 	]);
-	const rootedResidentColdEvidenceRowIds = collectRootedResidentColdEvidenceRowIds({
+	const rootedResidentColdEvidenceRowIds = await collectRootedResidentColdEvidenceRowIds({
 		descriptors: [...readableRegistry, ...readableManifestShards],
-		artifactRows,
+		table: params.tables.residentShardArtifacts,
+		view: params.residentIndexView,
+		isCurrent: params.isCurrent,
 	});
 	const rootedInvalidationShardKeys = new Set([
 		...readableShardKeys,
 		...overlayShardKeys,
 	]);
 
-	const orphanArtifactRowsRemoved = await deleteIfBudgetAllows(
-		artifactRows.filter((row) => !rootedArtifactIds.has(row.id)),
+	// A ready output may already have durable cold/resident rows before its registry
+	// transaction. Keep them until the existing healer settles the job, including
+	// Fold's reused shard ID with a new generation. Terminal jobs do not root outputs.
+	const pendingOutputShardIds = new Set(compactJobs
+		.filter(job => job.status === "building" || job.status === "ready_to_commit")
+		.map(job => job.outputShardId));
+	const orphanArtifactRowsRemoved = await scanAndDelete(
 		params.tables.residentShardArtifacts,
-		(row) => row.id,
+		key => rootedArtifactIds.has(key) || [...pendingOutputShardIds].some(id => key.startsWith(id + "@")),
+		row => rootedArtifactIds.has(row.id) || pendingOutputShardIds.has(row.shardId),
+		row => row.id,
 	);
 	const snapshotManifestsRemoved = await deleteIfBudgetAllows(
 		snapshotManifests.filter(
@@ -184,8 +196,9 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		params.tables.snapshotManifests,
 		(row) => row.snapshotId,
 	);
+	const keptOverlayIds = new Set(keptOverlayRows.map(row => row.id));
 	const overlayEntriesRemoved = await deleteIfBudgetAllows(
-		overlayRows.filter((row) => !keptOverlayRows.some((kept) => kept.id === row.id)),
+		overlayRows.filter((row) => !keptOverlayIds.has(row.id)),
 		params.tables.activeOverlayJournal,
 		(row) => row.id,
 	);
@@ -196,38 +209,69 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		params.tables.invalidations,
 		(row) => row.id,
 	);
-	const liveCompactJobIds = new Set(compactJobs.map((job) => job.jobId));
-	const compactTempArtifactsRemoved = await deleteIfBudgetAllows(
-		compactTempArtifacts.filter((artifact) => !liveCompactJobIds.has(artifact.jobId)),
+	const liveCompactJobIds = new Set(compactJobs
+		.filter(job => job.status !== "aborted" && job.status !== "failed")
+		.map(job => job.jobId));
+	const compactTempArtifactsRemoved = await scanAndDelete(
 		params.tables.compactTempArtifacts,
-		(row) => row.jobId,
+		key => liveCompactJobIds.has(key),
+		row => liveCompactJobIds.has(row.jobId),
+		row => row.jobId,
 	);
-	const coldEvidenceRowsRemoved =
-		(await deleteColdEvidenceRows(
-			bodyEvidenceRows,
-			params.tables.lexicalBodyEvidence,
-			rootedColdEvidenceShardKeys,
-			overlayShardKeys,
-			rootedResidentColdEvidenceRowIds,
-			deleteIfBudgetAllows,
-		)) +
-		(await deleteColdEvidenceRows(
-			hanDocEvidenceRows,
-			params.tables.lexicalHanDocEvidence,
-			rootedColdEvidenceShardKeys,
-			overlayShardKeys,
-			rootedResidentColdEvidenceRowIds,
-			deleteIfBudgetAllows,
-		)) +
-		(await deleteColdEvidenceRows(
-			hanBodyEvidenceRows,
-			params.tables.lexicalHanBodyEvidence,
-			rootedColdEvidenceShardKeys,
-			overlayShardKeys,
-			rootedResidentColdEvidenceRowIds,
-			deleteIfBudgetAllows,
-		));
+	let coldEvidenceRowsRemoved = 0;
+	for (const [table, suffixParts] of [
+		[params.tables.lexicalBodyEvidence, 4],
+		[params.tables.lexicalHanDocEvidence, 3],
+		[params.tables.lexicalHanBodyEvidence, 4],
+	] as const) {
+		if (table == null) continue;
+		const keep = (row: { id: string; shardId: string; shardGeneration: number }) =>
+			pendingOutputShardIds.has(row.shardId) || shouldKeepColdEvidenceRow({
+				row, rootedShardKeys: rootedColdEvidenceShardKeys,
+				overlayShardKeys, rootedResidentRowIds: rootedResidentColdEvidenceRowIds,
+			});
+		coldEvidenceRowsRemoved += await scanAndDelete(
+			table as GcTable<LexicalBodyEvidenceRow, string>,
+			key => {
+				// IDs have a fixed numeric suffix; shard IDs themselves can contain ':'.
+				const parts = key.split(":");
+				const shardId = parts.slice(0, -suffixParts).join(":");
+				const shardGeneration = Number(parts[parts.length - suffixParts]);
+				return keep({ id: key, shardId, shardGeneration });
+			}, keep, row => row.id,
+		);
+	}
 
+	async function scanAndDelete<Row extends Record<string, unknown>>(
+		table: GcTable<Row, string>, keepKey: (key: string) => boolean,
+		keepRow: (row: Row) => boolean, keyOf: (row: Row) => string,
+	): Promise<number> {
+		if (remainingDeletes <= 0 || params.isCurrent?.() === false) return 0;
+		if (table.orderBy == null || table.where == null) {
+			// Compatibility for non-Dexie adapters. Production and old Dexie schemas
+			// both support primary-key pages, with no value deserialization.
+			return deleteIfBudgetAllows((await table.toArray()).filter(row => !keepRow(row)), table, keyOf);
+		}
+		let after: string | undefined;
+		let deleted = 0;
+		while (remainingDeletes > 0 && params.isCurrent?.() !== false) {
+			await yieldToSearch();
+			if (params.isCurrent?.() === false) break;
+			const page = after == null ? table.orderBy(":id") : table.where(":id").above(after);
+			const keys = await page.limit(256).primaryKeys();
+			if (keys.length === 0 || params.isCurrent?.() === false) break;
+			for (const key of keys) {
+				if (remainingDeletes <= 0 || params.isCurrent?.() === false) break;
+				if (keepKey(key)) continue;
+				await table.delete(key);
+				remainingDeletes -= 1;
+				deleted += 1;
+			}
+			after = keys[keys.length - 1];
+			if (keys.length < 256) break;
+		}
+		return deleted;
+	}
 	return {
 		gcMs: Math.max(0, Date.now() - startedAt),
 		orphanArtifactRowsRemoved,
@@ -238,36 +282,6 @@ export async function runCoverageLexicalV3StorageGc(params: {
 		coldEvidenceRowsRemoved,
 		deleteBudgetExhausted: remainingDeletes <= 0,
 	};
-}
-
-async function deleteColdEvidenceRows<Row extends { id: string; shardId: string; shardGeneration: number }>(
-	rows: readonly Row[],
-	table: GcTable<Row, string> | undefined,
-	rootedShardKeys: ReadonlySet<string>,
-	overlayShardKeys: ReadonlySet<string>,
-	rootedResidentRowIds: ReadonlySet<string>,
-	deleteIfBudgetAllows: (
-		rows: readonly Row[],
-		table: GcTable<Row, string>,
-		keyOf: (row: Row) => string,
-	) => Promise<number>,
-): Promise<number> {
-	if (table == null) {
-		return 0;
-	}
-	return await deleteIfBudgetAllows(
-		rows.filter(
-			(row) =>
-				!shouldKeepColdEvidenceRow({
-					row,
-					rootedShardKeys,
-					overlayShardKeys,
-					rootedResidentRowIds,
-				}),
-		),
-		table,
-		(row) => row.id,
-	);
 }
 
 function shouldKeepColdEvidenceRow(params: {
@@ -286,23 +300,45 @@ function shouldKeepColdEvidenceRow(params: {
 	return params.rootedResidentRowIds.has(params.row.id);
 }
 
-function collectRootedResidentColdEvidenceRowIds(params: {
+async function collectRootedResidentColdEvidenceRowIds(params: {
 	descriptors: readonly ResidentShardDescriptor[];
-	artifactRows: readonly CoverageLexicalV3ResidentShardArtifactRow[];
-}): ReadonlySet<string> {
+	table: GcTable<CoverageLexicalV3ResidentShardArtifactRow, string>;
+	view?: ResidentIndexView | null;
+	isCurrent?: () => boolean;
+}): Promise<ReadonlySet<string>> {
 	const ids = new Set<string>();
-	const artifactRowsById = new Map(params.artifactRows.map((row) => [row.id, row]));
+	const bases = new Map<string, ResidentBase>();
+	for (const descriptor of params.view?.shardRegistry ?? []) {
+		const shard = params.view?.shards.find(shard => shard.shardId === descriptor.shardId && shard.generation === descriptor.generation);
+		if (shard != null) bases.set(artifactRowIdForDescriptor(descriptor), shard.base);
+	}
+	let fallbackRows: Map<string, CoverageLexicalV3ResidentShardArtifactRow> | undefined;
+	const seen = new Set<string>();
 	for (const descriptor of params.descriptors) {
-		const artifact = artifactRowsById.get(artifactRowIdForDescriptor(descriptor));
-		if (artifact == null) {
-			continue;
+		if (params.isCurrent?.() === false) break;
+		const id = artifactRowIdForDescriptor(descriptor);
+		const descriptorKey = JSON.stringify([shardKey(descriptor), id]);
+		if (seen.has(descriptorKey)) continue;
+		seen.add(descriptorKey);
+		let base = bases.get(id);
+		if (base == null) {
+			if (params.table.get != null) base = (await params.table.get(id))?.base;
+			else {
+				fallbackRows ??= new Map((await params.table.toArray()).map(row => [row.id, row]));
+				base = fallbackRows.get(id)?.base;
+			}
 		}
-		const docTable = artifact.base?.docTable;
-		const bodyBlocks = artifact.base?.bodyBlocks;
+
+		const docTable = base?.docTable;
+		const bodyBlocks = base?.bodyBlocks;
 		if (docTable == null || bodyBlocks == null) {
 			continue;
 		}
 		for (let docId = 0; docId < docTable.docCount; docId += 1) {
+			if (docId % 256 === 0) {
+				await yieldToSearch();
+				if (params.isCurrent?.() === false) return ids;
+			}
 			const docRef = docTable.docRefsByDocId[docId] ?? 0;
 			if (!Number.isFinite(docRef) || docRef <= 0) {
 				continue;
@@ -319,6 +355,10 @@ function collectRootedResidentColdEvidenceRowIds(params: {
 			const blockStart = docTable.bodyBlockStartByDocId[docId] ?? 0;
 			const blockCount = docTable.bodyBlockCountByDocId[docId] ?? 0;
 			for (let offset = 0; offset < blockCount; offset += 1) {
+				if (offset > 0 && offset % 256 === 0) {
+					await yieldToSearch();
+					if (params.isCurrent?.() === false) return ids;
+				}
 				const blockId = blockStart + offset;
 				ids.add(
 					buildLexicalBlockEvidenceRowId({
