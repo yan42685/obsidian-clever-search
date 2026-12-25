@@ -228,6 +228,8 @@ export type ResidentBaseSummary = Readonly<{
 }>;
 
 export type ResidentShard = Readonly<{
+	/** Immutable cold publication namespace; query/invalidation identity stays shardId. */
+	coldEvidenceShardId?: string;
 	shardId: string;
 	generation: number;
 	base: ResidentBase;

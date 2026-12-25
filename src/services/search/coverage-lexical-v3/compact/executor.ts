@@ -1,3 +1,4 @@
+import type { ActiveOverlayJournalStore } from "../active-overlay-journal";
 import type { CompactWorkerPersistence } from "./build-client";
 import { yieldToSearch } from "../yield-to-search";
 import type { CoverageLexicalV3ResidentShardArtifactStore } from "../artifact-loader";
@@ -28,6 +29,7 @@ export async function commitCompactTempArtifact(params: {
 	tempArtifact?: CompactTempArtifact;
 	workerPersistence?: CompactWorkerPersistence;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
+	overlayJournalStore?: ActiveOverlayJournalStore;
 	now?: number;
 }): Promise<CompactCommitResult> {
 	const startedAt = Date.now();
@@ -81,6 +83,7 @@ export async function commitCompactTempArtifact(params: {
 		...garbageInputDescriptors,
 		params.outputDescriptor,
 	]);
+	await removeFoldedOverlayEntries(params);
 	const committedJob = updateJob(params.job, "committed", params.now, {
 		commitMs: Date.now() - startedAt,
 	});
@@ -103,7 +106,8 @@ export async function runCompactGc(params: {
 	const garbage = registry.filter(
 		(shard) =>
 			shard.state === "garbage" &&
-			params.job.inputShardIds.includes(shard.shardId),
+			params.job.inputShardIds.includes(shard.shardId) &&
+			shard.shardId !== params.job.outputShardId,
 	);
 	for (const shard of garbage) {
 		await params.residentShardArtifactStore.removeResidentShardArtifact(shard);
@@ -125,6 +129,7 @@ export async function runCompactMaintenanceHeal(params: {
 	tempArtifactStore: CompactTempArtifactStore;
 	outputDescriptorsByJobId?: ReadonlyMap<string, ResidentShardDescriptor>;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
+	overlayJournalStore?: ActiveOverlayJournalStore;
 	now?: number;
 }): Promise<readonly CompactMaintenanceExecutorResult[]> {
 	const jobs = await params.jobStore.loadJobs();
@@ -139,6 +144,7 @@ export async function runCompactMaintenanceHeal(params: {
 		} else if (action.type === "complete_commit") {
 			if (compactOutputAlreadyVisible(job, registry)) {
 				await markCompactInputsGarbage(params.stores, job);
+				await removeFoldedOverlayEntries({ ...params, job });
 				await params.jobStore.saveJob(updateJob(job, "committed", params.now));
 				results.push({ action: "committed", jobId: job.jobId });
 				continue;
@@ -178,6 +184,7 @@ async function markCompactInputsGarbage(
 	stores: CoverageLexicalV3ProductionStores,
 	job: CompactJobManifest,
 ): Promise<void> {
+	if (job.fold != null) return;
 	const registry = await stores.shardRegistry.loadRegistry();
 	const inputShardIds = new Set(job.inputShardIds);
 	await stores.shardRegistry.updateShards(
@@ -194,6 +201,7 @@ function compactOutputAlreadyVisible(
 	return registry.some(
 		(shard) =>
 			shard.shardId === job.outputShardId &&
+			(job.fold == null || shard.generation === job.fold.outputGeneration) &&
 			(shard.state === "active" ||
 				shard.state === "sealing" ||
 				shard.state === "sealed"),
@@ -237,4 +245,13 @@ function updateJob(
 		updatedAt: now,
 		stats: stats == null ? job.stats : { ...job.stats, ...stats },
 	};
+}
+
+async function removeFoldedOverlayEntries(params: {
+ job: CompactJobManifest;
+ overlayJournalStore?: ActiveOverlayJournalStore;
+}): Promise<void> {
+ if (params.job.fold == null) return;
+ if (params.overlayJournalStore == null) throw new Error("Fold recovery requires overlay journal store");
+ await params.overlayJournalStore.removeEntries(params.job.fold.overlayEntryIds);
 }

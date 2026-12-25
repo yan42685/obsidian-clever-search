@@ -53,6 +53,7 @@ function compactOutputAlreadyCommitted(
 	return committedRegistry.some(
 		(shard) =>
 			shard.shardId === job.outputShardId &&
+			(job.fold == null || shard.generation === job.fold.outputGeneration) &&
 			isReadableShardState(shard.state),
 	);
 }
@@ -61,6 +62,10 @@ function compactInputsStillCommitted(
 	job: CompactJobManifest,
 	committedRegistry: readonly ResidentShardDescriptor[],
 ): boolean {
+	if (job.fold != null) return committedRegistry.some(shard =>
+		shard.shardId === job.outputShardId && shard.state === "active" &&
+		shard.generation === job.fold!.inputGeneration &&
+		shard.artifactOwner === job.fold!.inputArtifactOwner);
 	const committedShardIds = new Set(
 		committedRegistry
 			.filter((shard) => shard.state === "sealed")

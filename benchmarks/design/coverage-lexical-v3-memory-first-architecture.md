@@ -1664,3 +1664,14 @@ Worker，再记录 aborted/删除 temp。ready 后不对热视图伪造完整冷
 
 本阶段完成 D 接入；不声明串行编辑等待、Overlay 或 Fold 的 Worker 迁移已经解决。
 后续 Overlay/Fold 研究只在 tmp 隔离副本进行，不包含本次提交。
+
+
+### 2026-12-25 Overlay P0 与 Fold 两项 P1（工作树，未提交/部署）
+
+P0 已完成不可变 Overlay 冷证据命名空间、确定性 journal-prefix 恢复、独立引擎准备后原子热切换，以及沿用读者 lease 的 GC 根保护。基线真实 Edge 旧读者英文 1→0→1 已复现；修复后在途查询跨冷/热发布、并发排队 rename/delete、Fold 和 GC 的三轮探针均为 1→1→1，在读者释放后可回收退役 prefix；失败与重试保留稳定回归。
+
+P1 已将 active/Fold fallback 冷写按最多 64 行分批编码并明确让出任务；原 seal 上限内单 active Fold 复用 D 默认 Blob Worker、现有 Jieba binary 缓存及原 full-temp/resident 持久化。正常构建/提交路径主线程无 full-temp/resident 大写与 full-temp 回读。新增 Fold durable manifest、generation/prefix/invalidation 校验和 ready 后恢复；维护失败后的排队编辑先恢复再选 generation，恢复 reload 失败保持写屏障供重试。编辑仍串行，普通 Overlay 重建、阈值与超 seal 的原多输出路径保留，未实施 P2/P3 或 B/C。
+
+最终隔离 production build、build/test 双类型与 109 suites / 825 tests 通过。真实 Edge16类正常/取消/失效/事务中止/版本变化/持久提交故障与恢复通过。三轮 baseline→batch→worker 串行对照覆盖单/多篇 Overlay、小 Fold、3600篇约7.49MB 的条数与字节两种真实触发。仅批写将六场大 Fold 的连续 18000/18120 put 降至64，>400ms 样本从6降至0；Worker 九场 Fold 全部实际执行，主线程大 put 为0。条数/字节场景 Worker 总耗时中位数17.76/18.26s，完整查询2.07/2.31s，串行编辑最大排队中位数16.83/17.98s，未解决整体编辑延迟目标。
+
+Worker 三轮仍出现一次451.1ms迟到，已定位到 Fold 完成后的既有 GC 窗口；GC 仍全量读取大 temp/resident/cold 表，因此“正常提交无重复大读”不等于整个维护周期没有大对象回读。没有通过暂停查询、改阈值或迁移 GC 来隐藏此残留。建议根据本次数据再决定 P2 的编辑优先/GC 安全边界；普通小 Overlay 的独立新 Worker 暂无收益证据，P3 后置。本次未运行 Obsidian或触碰真实数据，详细结果、原始数据、复测入口及宿主模拟限制见 tmp/p0-p1-20261225/REPORT.md。

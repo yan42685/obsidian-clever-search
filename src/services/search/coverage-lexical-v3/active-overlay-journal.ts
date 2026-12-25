@@ -330,9 +330,11 @@ function assembleOverlayResidentArtifacts(
 	artifacts: ResidentHotBaseArtifacts,
 ): ActiveOverlayResidentArtifacts {
 	const overlayShardId = buildOverlayShardId(params.activeShardId);
+	const coldEvidenceShardId = buildOverlayColdEvidenceShardId(params);
 	return {
 		shard: {
 			shardId: overlayShardId,
+			coldEvidenceShardId,
 			generation: params.activeShardGeneration,
 			base: {
 				...artifacts.base,
@@ -341,20 +343,31 @@ function assembleOverlayResidentArtifacts(
 		},
 		bodyEvidenceRows: remapOverlayBodyEvidenceRows(
 			artifacts,
-			overlayShardId,
+			coldEvidenceShardId,
 			params.activeShardGeneration,
 		),
 		hanDocEvidenceRows: remapOverlayHanDocEvidenceRows(
 			artifacts,
-			overlayShardId,
+			coldEvidenceShardId,
 			params.activeShardGeneration,
 		),
 		hanBodyEvidenceRows: remapOverlayHanBodyEvidenceRows(
 			artifacts,
-			overlayShardId,
+			coldEvidenceShardId,
 			params.activeShardGeneration,
 		),
 	};
+}
+
+/** The journal prefix survives reloads; uncommitted output never replaces a live prefix. */
+export function buildOverlayColdEvidenceShardId(params: {
+ activeShardId: string;
+ activeShardGeneration: number;
+ entries: readonly Pick<ActiveOverlayJournalEntry, "sequence">[];
+}): string {
+ let sequence = 0;
+ for (const entry of params.entries) sequence = Math.max(sequence, entry.sequence);
+ return `${params.activeShardId}@overlay-${params.activeShardGeneration}-${sequence}:overlay`;
 }
 
 export function buildOverlayShardId(activeShardId: string): string {

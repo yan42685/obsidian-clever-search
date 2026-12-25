@@ -1354,6 +1354,99 @@ describe("coverage lexical v3 file search engine", () => {
 		expect(engine.overlayReadEngine).toBeNull();
 	});
 
+
+	test.each(["commit", "cold failure", "journal failure"])("immutable overlay cold publications retain in-flight English readers across %s", async mode => {
+		const engine = new CoverageLexicalV3FileSearchEngine();
+		const original = createDocument({docRef:1,path:"body.md",basename:"body",content:"legacyvisibility",generation:1});
+		await engine.reIndexAll([original]);
+		const stores = {productionStores:createMemoryCoverageLexicalV3ProductionStores(),overlayJournalStore:new MemoryActiveOverlayJournalStore()};
+		engine.getPersistentStores = () => stores;
+		const body = new Map(), hanDoc = new Map(), hanBody = new Map();
+		const save = target => async rows => { for (const row of rows) target.set(row.id,row); };
+		const read = (target,key) => async refs => new Map(refs.flatMap(ref => {const id=key(ref);return target.has(id)?[[id,target.get(id)]]:[];}));
+		engine.getFileSnapshotStore = () => ({
+			publishLexicalBodyEvidence:save(body),publishLexicalHanDocEvidence:save(hanDoc),publishLexicalHanBodyEvidence:save(hanBody),
+			readLexicalBodyEvidenceForBlocks:read(body,buildLexicalBlockEvidenceRowId),readLexicalHanDocEvidenceForDocs:read(hanDoc,buildLexicalDocEvidenceRowId),readLexicalHanBodyEvidenceForBlocks:read(hanBody,buildLexicalBlockEvidenceRowId),
+		});
+		await engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[{...original,generation:2}]});
+		const oldView = await engine.getSearchReadView();
+		const request={queryText:"legacyvisibility",isFuzzy:false,isPrefixMatch:false,maxItemResults:10};
+		expect((await engine.searchFiles(request)).map(x=>x.path)).toEqual(["body.md"]);
+		// Start a reader before cold publication, but defer its actual evidence reads.
+		const hydrate=engine.hydrateRankingEvidenceForCandidates.bind(engine);
+		let readEntered,releaseRead;
+		const reading=new Promise(r=>{readEntered=r;}), readGate=new Promise(r=>{releaseRead=r;});
+		let held=false;
+		engine.hydrateRankingEvidenceForCandidates=async (...args)=>{if(!held){held=true;readEntered();await readGate;}return hydrate(...args);};
+		const inflight=engine.searchFiles(request); await reading;
+		let entered, release;
+		const published=new Promise(r=>{entered=r;}), gate=new Promise(r=>{release=r;});
+		const publish=engine.publishOverlayEvidenceForArtifacts.bind(engine);
+		engine.publishOverlayEvidenceForArtifacts=async artifacts=>{await publish(artifacts);entered();await gate;if(mode==="cold failure")throw Error("cold failure");};
+		const append=stores.overlayJournalStore.appendOverlayEntries.bind(stores.overlayJournalStore);
+		if(mode==="journal failure")stores.overlayJournalStore.appendOverlayEntries=async()=>{throw Error("journal failure");};
+		const extra=createDocument({docRef:2,path:"extra.md",basename:"extra",content:Array.from({length:80},(_,i)=>"aaa"+i+"lexeme").join(" "),generation:1});
+		const write=engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[extra]});
+		const outcome=write.then(()=>null,e=>e.message); await published;
+		expect((await engine.searchFiles(request)).map(x=>x.path)).toEqual(["body.md"]);
+		releaseRead(); expect((await inflight).map(x=>x.path)).toEqual(["body.md"]);
+		release(); expect(await outcome).toBe(mode==="commit"?null:mode);
+		expect((await engine.searchFilesInView(request,oldView)).map(x=>x.path)).toEqual(["body.md"]);
+		stores.overlayJournalStore.appendOverlayEntries=append;
+		engine.publishOverlayEvidenceForArtifacts=publish;
+		if(mode!=="commit")await engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[extra]});
+		// Queued rename/update/delete retain one version and invalidate the correct identity.
+		await Promise.all([
+			engine.applyOverlayRecoveryChanges({deletePaths:["body.md"],upsertDocuments:[{...original,path:"renamed.md",generation:3,content:"freshvisibility"}]}),
+			engine.applyOverlayRecoveryChanges({deletePaths:["extra.md"],upsertDocuments:[]}),
+		]);
+		expect((await engine.searchFiles(request))).toEqual([]);
+		expect((await engine.searchFiles({...request,queryText:"freshvisibility"})).map(x=>x.path)).toEqual(["renamed.md"]);
+		expect((await engine.searchFilesInView(request,oldView)).map(x=>x.path)).toEqual(["body.md"]);
+		expect(engine.activeSearchReaders).toBe(0);
+		// Restore reconstructs the identical namespace from the durable journal prefix.
+		const active=engine.getActiveBaseShardDescriptor(), namespace=engine.engine.getResidentIndexView().shards.at(-1).coldEvidenceShardId;
+		await engine.reloadOverlayRuntimeState(stores,active);
+		expect(engine.engine.getResidentIndexView().shards.at(-1).coldEvidenceShardId).toBe(namespace);
+		expect((await engine.searchFiles({...request,queryText:"freshvisibility"})).map(x=>x.path)).toEqual(["renamed.md"]);
+	});
+
+
+	test.each([false, true])("a queued edit recovers a failed durable Fold before selecting its journal generation (reload failure: %s)", async failReload => {
+		const engine=new CoverageLexicalV3FileSearchEngine(),active={shardId:"active-1",generation:1,state:"active",artifactOwner:"old-owner",createdOrder:1,sourceBytes:0,docCount:0};
+		const empty=buildResidentHotBaseArtifacts([]),shard={shardId:active.shardId,generation:1,base:{...empty.base,fuzzyRescue:empty.fuzzyRescueIndex}};
+		const original=createDocument({docRef:1,path:"queued.md",basename:"queued",folder:"",content:"oldtarget",generation:64});
+		const entries=Array.from({length:64},(_,i)=>({id:"active-1@1:"+(i+1),sequence:i+1,activeShardId:active.shardId,activeShardGeneration:1,operation:"append",document:{...original,generation:i+1},sourceBytes:10,createdAt:1}));
+		const artifactStore=createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable(row=>row.id));
+		await artifactStore.publishResidentShardArtifact({descriptor:active,shard,createdAt:1});
+		const stores={productionStores:createMemoryCoverageLexicalV3ProductionStores({registry:[active]}),artifactStore,overlayJournalStore:new MemoryActiveOverlayJournalStore(entries),snapshotStore:new MemoryCoverageLexicalV3SnapshotStore(),compactJobStore:new MemoryCompactJobManifestStore(),compactTempArtifactStore:new MemoryCompactTempArtifactStore()};
+		engine.getPersistentStores=()=>stores;
+		engine.getFileSnapshotStore=()=>({publishLexicalBodyEvidence:async()=>{},publishLexicalHanDocEvidence:async()=>{},publishLexicalHanBodyEvidence:async()=>{},readIndexedTextSnapshots:async()=>new Map(),readIndexedMetadata:async()=>new Map()});
+		engine.engine.loadResidentIndexView({version:1,shards:[shard],shardRegistry:[active]});
+		await engine.reloadOverlayRuntimeState(stores,active);engine.loadDocumentViewsFromResidentIndex();
+		let entered,release,fail=true;
+		const reached=new Promise(r=>entered=r),gate=new Promise(r=>release=r);
+		engine.getColdEvidencePublisher=()=>({publishBodyEvidence:async()=>{if(fail){entered();await gate;fail=false;throw Error("cold interrupted");}}});
+		const maintenance=engine.runSerializedOverlayTask(()=>engine.runPostSnapshotMaintenance(stores));
+		const failed=expect(maintenance).rejects.toThrow("cold interrupted");await reached;
+		const reload=engine.reloadRuntimeFromPersistentStores.bind(engine);
+		if(failReload)engine.reloadRuntimeFromPersistentStores=async()=>false;
+		const edit=engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[{...original,generation:65,content:"newtarget"}]});
+		const editOutcome=failReload?expect(edit).rejects.toThrow("Maintenance recovery could not restore committed view"):edit;
+		release();await failed;await editOutcome;
+		if(failReload){
+			expect(engine.maintenanceRecoveryRequired).toBe(true);
+			expect(await stores.overlayJournalStore.loadEntries({activeShardId:active.shardId,activeShardGeneration:2})).toEqual([]);
+			engine.reloadRuntimeFromPersistentStores=reload;
+			await engine.applyOverlayRecoveryChanges({deletePaths:[],upsertDocuments:[{...original,generation:65,content:"newtarget"}]});
+		}
+		expect(engine.maintenanceRecoveryRequired).toBe(false);
+		expect((await stores.productionStores.shardRegistry.loadRegistry())[0].generation).toBe(2);
+		expect(await stores.overlayJournalStore.loadEntries({activeShardId:active.shardId,activeShardGeneration:1})).toEqual([]);
+		expect(await stores.overlayJournalStore.loadEntries({activeShardId:active.shardId,activeShardGeneration:2})).toEqual([expect.objectContaining({document:expect.objectContaining({generation:65})})]);
+		expect(engine.collectCurrentDocumentVersionsByPath().get("queued.md").docGeneration).toBe(65);
+	});
+
 	test("overlay writes serve the old ranked view and publish the new cache token only after commit", async () => {
 		const engine = new CoverageLexicalV3FileSearchEngine();
 		const original = createDocument({ docRef: 1, path: "stable.md", basename: "oldtarget", content: "oldtarget", generation: 1 });

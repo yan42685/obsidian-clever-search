@@ -1,3 +1,7 @@
+import type { CompactBuildOptions } from "./compact/build-client";
+import type { CompactJobManifestStore, CompactTempArtifactStore } from "./compact/stores";
+import { publishFoldWithDurableIntent } from "./fold-publisher";
+import { estimateDocumentSourceBytes } from "./append-planner";
 import type { IndexedDocument } from "src/globals/search-types";
 import { loadCurrentActiveDocuments } from "./active-document-source";
 import type {
@@ -61,6 +65,9 @@ export async function runActiveOverlayFoldMaintenanceJob(params: {
 	now?: number;
 	tokenizeDocumentText?: V3DocumentTokenizer;
 	coldEvidencePublisher?: ActiveShardColdEvidencePublisher;
+	compactJobStore?: CompactJobManifestStore;
+	compactTempArtifactStore?: CompactTempArtifactStore;
+	compactBuildOptions?: CompactBuildOptions;
 }): Promise<ActiveOverlayFoldResult | null> {
 	const entries = await params.overlayJournalStore.loadActiveOverlayEntries({
 		activeShardId: params.activeShard.shardId,
@@ -83,6 +90,27 @@ export async function runActiveOverlayFoldMaintenanceJob(params: {
 		docCount: 0,
 		artifactOwner: `${params.activeShard.shardId}@fold-${nextGeneration}`,
 	};
+	const sourceBytes = foldedDocuments.reduce((sum, document) => sum + estimateDocumentSourceBytes(document), 0);
+	if (params.compactJobStore != null && params.compactTempArtifactStore != null &&
+		sourceBytes <= (params.sealSourceBytes ?? DEFAULT_SHARD_SEAL_SOURCE_BYTES)) {
+		await publishFoldWithDurableIntent({
+			...params,
+			compactJobStore: params.compactJobStore,
+			compactTempArtifactStore: params.compactTempArtifactStore,
+			documents: foldedDocuments,
+			entries,
+			outputDescriptor: { ...activeShardForFold, sourceBytes, docCount: foldedDocuments.length },
+		});
+		return {
+			appendTargetShard: { ...activeShardForFold, sourceBytes, docCount: foldedDocuments.length },
+			sealedActiveShard: null,
+			publishedShards: [{ ...activeShardForFold, sourceBytes, docCount: foldedDocuments.length }],
+			appendedDocCount: foldedDocuments.length,
+			invalidationCount: 0,
+			clearedOverlayEntries: entries.length,
+			oldActiveArtifactOwner: params.activeShard.artifactOwner,
+		};
+	}
 	const result = await publishActiveShardAppend({
 		stores: params.stores,
 		residentShardArtifactStore: params.residentShardArtifactStore,

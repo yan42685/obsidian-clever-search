@@ -337,3 +337,14 @@ describe("coverage lexical v3 storage gc", () => {
 		expect([...snapshotManifests.rows.keys()]).toEqual(["v3-snapshot-20-10"]);
 	});
 });
+
+
+test("cold GC keeps the durable overlay prefix and removes failed and superseded namespaces", async () => {
+ const table=(rows: any[]=[],key="id")=>new MemoryTable<any>(rows,row=>row[key]);
+ const active={shardId:"active-1",generation:1,state:"active",artifactOwner:"active-1",createdOrder:1,sourceBytes:0,docCount:0};
+ const cold=(sequence:number)=>({id:"cold"+sequence,shardId:`active-1@overlay-1-${sequence}:overlay`,shardGeneration:1});
+ const body=table([cold(1),cold(2),cold(3)]);
+ const tables={residentShardArtifacts:table(),snapshotManifests:table(),shardRegistry:table([active],"shardId"),activeOverlayJournal:table([1,2].map(sequence=>({id:"active-1@1:"+sequence,sequence,activeShardId:"active-1",activeShardGeneration:1,operation:"append",sourceBytes:1,createdAt:1}))),invalidations:table(),compactJobs:table([],"jobId"),compactTempArtifacts:table([],"jobId"),lexicalBodyEvidence:body};
+ await runCoverageLexicalV3StorageGc({tables});
+ expect([...body.rows.keys()]).toEqual(["cold2"]);
+});

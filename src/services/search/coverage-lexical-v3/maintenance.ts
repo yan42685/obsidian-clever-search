@@ -96,6 +96,7 @@ export async function runCoverageLexicalV3Maintenance(params: {
 			residentShardArtifactStore: params.residentShardArtifactStore,
 			jobStore: params.compactJobStore,
 			tempArtifactStore: params.compactTempArtifactStore,
+			overlayJournalStore: params.overlayJournalStore,
 			coldEvidencePublisher: params.coldEvidencePublisher,
 			now,
 		});
@@ -129,6 +130,9 @@ export async function runCoverageLexicalV3Maintenance(params: {
 				indexedSnapshotReader: params.indexedSnapshotReader,
 				tokenizeDocumentText: params.tokenizeDocumentText,
 				coldEvidencePublisher: params.coldEvidencePublisher,
+				compactJobStore: params.compactJobStore,
+				compactTempArtifactStore: params.compactTempArtifactStore,
+				compactBuildOptions: params.compactBuildOptions,
 				now,
 			}).catch((error) => {
 				if (isMissingActiveDocumentSourceError(error)) {
@@ -143,7 +147,9 @@ export async function runCoverageLexicalV3Maintenance(params: {
 
 	if (
 		params.compactJobStore != null &&
-		params.compactTempArtifactStore != null
+		params.compactTempArtifactStore != null &&
+		!params.compactBuildOptions?.signal?.aborted &&
+		params.compactBuildOptions?.isCurrent?.() !== false
 	) {
 		const compactStartedAt = Date.now();
 		const compacted = await maybeRunOneCompactJob({

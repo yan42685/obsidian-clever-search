@@ -19,10 +19,17 @@ export type CompactJobStats = Readonly<{
 	commitMs: number;
 }>;
 
-export type CompactJobKind = "internal" | "adjacent_small_shard_merge" | "small_shard_repack";
+export type CompactJobKind = "active_overlay_fold" | "internal" | "adjacent_small_shard_merge" | "small_shard_repack";
 
 export type CompactJobManifest = Readonly<{
 	jobId: string;
+	/** Fold shares the D commit protocol, replacing one active generation in place. */
+	fold?: Readonly<{
+		inputGeneration: number;
+		inputArtifactOwner: string;
+		outputGeneration: number;
+		overlayEntryIds: readonly string[];
+	}>;
 	kind: CompactJobKind;
 	inputShardIds: readonly string[];
 	outputShardId: string;

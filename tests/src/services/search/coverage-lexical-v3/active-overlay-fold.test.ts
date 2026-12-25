@@ -399,3 +399,16 @@ describe("coverage lexical v3 active overlay fold", () => {
 		).toHaveLength(1);
 	});
 });
+
+
+test("active/Fold fallback cold publication bounds each write and yields between batches",async()=>{
+ const active=activeDescriptor(),stores=createMemoryCoverageLexicalV3ProductionStores({registry:[active]});
+ const artifacts=createDexieCoverageLexicalV3ResidentShardArtifactStore(new FakeArtifactTable<CoverageLexicalV3ResidentShardArtifactRow,string>(row=>row.id));
+ const sizes:number[]=[],turns:number[]=[];let turn=0;
+ const timer=setInterval(()=>{turn++;},0);
+ try {
+  await publishActiveShardAppend({stores,residentShardArtifactStore:artifacts,activeShard:active,currentActiveDocuments:[],changes:Array.from({length:130},(_,i)=>({document:doc(i+".md","body target "+i,i+1)})),coldEvidencePublisher:{publishBodyEvidence:async rows=>{sizes.push(rows.length);turns.push(turn);}},plannerOptions:{sealSourceBytes:1024*1024}});
+ } finally {clearInterval(timer);}
+ expect(sizes.length).toBeGreaterThan(1);expect(Math.max(...sizes)).toBeLessThanOrEqual(64);
+ expect(turns.every((value,index)=>index===0||value>turns[index-1])).toBe(true);
+});

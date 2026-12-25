@@ -60,6 +60,7 @@ import { ResidentVersionLookup, type CurrentDocumentVersion } from "./version-lo
 import {
 	DexieCompactJobManifestStore,
 	DexieCompactTempArtifactStore,
+	runCompactMaintenanceHeal,
 	type CompactJobManifestStore,
 	type CompactTempArtifactStore,
 } from "./compact";
@@ -333,6 +334,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	private engine = new CoverageLexicalV3Engine();
 	private compactAbort: AbortController | null = null;
 	private maintenanceCancelled = false;
+	private maintenanceRecoveryRequired = false;
 	private maintenanceReadEngine: CoverageLexicalV3Engine | null = null;
 	private overlayReadEngine: CoverageLexicalV3Engine | null = null;
 	private activeSearchReaders = 0;
@@ -382,6 +384,7 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		this.residentRebuildGeneration += 1;
 		this.residentRebuildRequested = false;
 		this.overlayRecoveryGeneration += 1;
+		this.maintenanceRecoveryRequired = false;
 		this.documentViewsByPath.clear();
 		this.pendingDocumentContentsByPath.clear();
 		this.pendingDocumentMetadataByPath.clear();
@@ -910,16 +913,17 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		if (!result.loaded || isCancelled()) {
 			return false;
 		}
+		const activeShard = this.getActiveBaseShardDescriptor(restoredEngine);
+		if (activeShard != null) {
+			await this.reloadOverlayRuntimeState(persistentStores, activeShard, undefined, restoredEngine);
+		}
+		if (isCancelled()) return false;
 		this.residentRebuildGeneration += 1;
 		this.engine = restoredEngine;
 		this.documentViewsByPath.clear();
 		this.pendingDocumentContentsByPath.clear();
 		this.pendingDocumentMetadataByPath.clear();
 		this.loadDocumentViewsFromResidentIndex();
-		const activeShard = this.getActiveBaseShardDescriptor();
-		if (activeShard != null) {
-			await this.reloadOverlayRuntimeState(persistentStores, activeShard);
-		}
 		return true;
 	}
 
@@ -1037,6 +1041,12 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 	): Promise<boolean> {
 		if (recoveryGeneration !== this.overlayRecoveryGeneration) {
 			return true;
+		}
+		// A failed durable Fold must finish before a queued edit selects its base
+		// generation. Otherwise recovery could strand the edit on the old journal.
+		if (this.maintenanceRecoveryRequired) {
+			await this.recoverMaintenanceBeforeWrite();
+			if (recoveryGeneration !== this.overlayRecoveryGeneration) return true;
 		}
 		const activeShard = this.getActiveBaseShardDescriptor();
 		if (activeShard == null) {
@@ -1169,8 +1179,9 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 		persistentStores: CoverageLexicalV3PersistentStores,
 		activeShard: ResidentShardDescriptor,
 		overlayArtifacts?: ActiveOverlayResidentArtifacts,
+		engine: CoverageLexicalV3Engine = this.engine,
 	): Promise<void> {
-		this.engine.loadShardInvalidations(
+		engine.loadShardInvalidations(
 			await persistentStores.productionStores.invalidations.loadInvalidations(),
 		);
 		const artifacts =
@@ -1185,11 +1196,13 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 					}),
 				tokenizeDocumentText: (text) => this.getDocumentTerms(text),
 			});
-		this.engine.loadOverlayResidentShard(artifacts.shard);
+		// Replay also migrates legacy journal prefixes to immutable cold namespaces.
+		if (overlayArtifacts == null) await this.publishOverlayEvidenceForArtifacts(artifacts);
+		engine.loadOverlayResidentShard(artifacts.shard);
 	}
 
-	private getActiveBaseShardDescriptor(): ResidentShardDescriptor | null {
-		const indexView = this.engine.getResidentIndexView();
+	private getActiveBaseShardDescriptor(engine: CoverageLexicalV3Engine = this.engine): ResidentShardDescriptor | null {
+		const indexView = engine.getResidentIndexView();
 		if (indexView == null) {
 			return null;
 		}
@@ -1321,13 +1334,42 @@ export class CoverageLexicalV3FileSearchEngine implements FileSearchEngine {
 			...persistentStores,
 			artifactStore: cachePublishedResidentShardArtifacts(persistentStores.artifactStore),
 		};
+		const generation = this.overlayRecoveryGeneration;
+		this.maintenanceRecoveryRequired = true;
 		this.maintenanceReadEngine = this.engine.getResidentIndexView() == null ? null : this.engine.snapshotForSearch();
 		try {
 			await this.runPostSnapshotMaintenanceInternal(persistentStores);
+			if (generation === this.overlayRecoveryGeneration) {
+				this.maintenanceRecoveryRequired = this.compactAbort?.signal.aborted === true;
+			}
 		} finally {
 			this.compactAbort = null;
 			this.maintenanceReadEngine = null;
 		}
+	}
+
+	private async recoverMaintenanceBeforeWrite(): Promise<void> {
+		const generation = this.overlayRecoveryGeneration;
+		const stores = this.getPersistentStores();
+		if (stores.compactJobStore != null && stores.compactTempArtifactStore != null) {
+			await runCompactMaintenanceHeal({
+				stores: stores.productionStores,
+				residentShardArtifactStore: stores.artifactStore,
+				overlayJournalStore: stores.overlayJournalStore,
+				jobStore: stores.compactJobStore,
+				tempArtifactStore: stores.compactTempArtifactStore,
+				coldEvidencePublisher: this.getColdEvidencePublisher(),
+			});
+		}
+		if (generation !== this.overlayRecoveryGeneration) return;
+		await writeCoverageLexicalV3Snapshot({ snapshotStore: stores.snapshotStore,
+			stores: stores.productionStores, overlayJournalStore: stores.overlayJournalStore });
+		await healCoverageLexicalV3SnapshotState({ snapshotStore: stores.snapshotStore });
+		if (generation !== this.overlayRecoveryGeneration) return;
+		const loaded = await this.reloadRuntimeFromPersistentStores(stores, () => generation !== this.overlayRecoveryGeneration);
+		if (generation !== this.overlayRecoveryGeneration) return;
+		if (!loaded) throw new Error("Maintenance recovery could not restore committed view");
+		this.maintenanceRecoveryRequired = false;
 	}
 
 	private async runPostSnapshotMaintenanceInternal(
@@ -2916,7 +2958,7 @@ function buildLexicalDocEvidenceLocatorForLiveDocSlot(
 		return null;
 	}
 	return {
-		shardId: residentShard.shardId,
+		shardId: residentShard.coldEvidenceShardId ?? residentShard.shardId,
 		shardGeneration: residentShard.generation,
 		docRef,
 		generation: getLiveDocGeneration(residentBase, liveDocSlot),
@@ -2946,8 +2988,8 @@ function getCachedLexicalDocEvidenceLocatorEntry(
 		locator == null
 			? null
 			: {
-					shardId: locator.shardId,
-					shardGeneration: locator.shardGeneration,
+					shardId: residentShard.shardId,
+					shardGeneration: residentShard.generation,
 					locator,
 					rowId: buildLexicalDocEvidenceRowId(locator),
 				};
@@ -3001,8 +3043,8 @@ function getCachedLexicalBlockEvidenceLocatorEntry(
 		locator == null
 			? null
 			: {
-					shardId: locator.shardId,
-					shardGeneration: locator.shardGeneration,
+					shardId: residentShard.shardId,
+					shardGeneration: residentShard.generation,
 					locator,
 					rowId: buildLexicalBlockEvidenceRowId(locator),
 				};

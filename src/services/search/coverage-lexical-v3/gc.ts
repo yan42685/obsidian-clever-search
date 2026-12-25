@@ -6,7 +6,7 @@ import type {
 	LexicalHanDocEvidenceRow,
 } from "src/services/database/database";
 import type { ActiveOverlayJournalRow } from "./active-overlay-journal";
-import { buildOverlayShardId } from "./active-overlay-journal";
+import { buildOverlayColdEvidenceShardId, buildOverlayShardId } from "./active-overlay-journal";
 import type { CoverageLexicalV3ResidentShardArtifactRow } from "./artifact-loader";
 import {
 	buildLexicalBlockEvidenceRowId,
@@ -138,6 +138,23 @@ export async function runCoverageLexicalV3StorageGc(params: {
 			),
 		),
 	);
+	// Root only the latest durable prefix for each active generation. Old prefixes
+	// are collected by the existing host reader-lease guard after publication.
+	const overlayPrefixes = new Map<string, typeof keptOverlayRows>();
+	for (const row of keptOverlayRows) {
+		const key = shardKeyFromParts(row.activeShardId, row.activeShardGeneration);
+		const rows = overlayPrefixes.get(key) ?? [];
+		rows.push(row);
+		overlayPrefixes.set(key, rows);
+	}
+	for (const rows of overlayPrefixes.values()) {
+		const first = rows[0];
+		overlayShardKeys.add(shardKeyFromParts(buildOverlayColdEvidenceShardId({
+			activeShardId: first.activeShardId,
+			activeShardGeneration: first.activeShardGeneration,
+			entries: rows,
+		}), first.activeShardGeneration));
+	}
 	const rootedColdEvidenceShardKeys = new Set([
 		...readableShardKeys,
 		...overlayShardKeys,

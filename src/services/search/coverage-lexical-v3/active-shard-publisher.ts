@@ -1,3 +1,4 @@
+import { yieldToSearch } from "./yield-to-search";
 import type { IndexedDocument } from "src/globals/search-types";
 import {
 	buildLexicalBlockEvidenceRowId,
@@ -315,15 +316,16 @@ async function publishColdEvidence(
 	if (publisher == null) {
 		return;
 	}
-	await Promise.all([
-		rows.bodyEvidenceRows.length > 0
-			? publisher.publishBodyEvidence?.(rows.bodyEvidenceRows) ?? Promise.resolve()
-			: Promise.resolve(),
-		rows.hanDocEvidenceRows.length > 0
-			? publisher.publishHanDocEvidence?.(rows.hanDocEvidenceRows) ?? Promise.resolve()
-			: Promise.resolve(),
-		rows.hanBodyEvidenceRows.length > 0
-			? publisher.publishHanBodyEvidence?.(rows.hanBodyEvidenceRows) ?? Promise.resolve()
-			: Promise.resolve(),
-	]);
+	// Bound encoding and native IndexedDB put bursts, including no-Worker Fold.
+	for (const [evidence, publish] of [
+		[rows.bodyEvidenceRows, publisher.publishBodyEvidence],
+		[rows.hanDocEvidenceRows, publisher.publishHanDocEvidence],
+		[rows.hanBodyEvidenceRows, publisher.publishHanBodyEvidence],
+	] as const) {
+		if (publish == null) continue;
+		for (let offset = 0; offset < evidence.length; offset += 64) {
+			await yieldToSearch();
+			await (publish as (rows: readonly unknown[]) => Promise<void>).call(publisher, evidence.slice(offset, offset + 64));
+		}
+	}
 }
