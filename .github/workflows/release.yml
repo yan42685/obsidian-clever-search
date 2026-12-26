@@ -70,8 +70,21 @@ jobs:
           # 4. 压缩成带版本号的 ZIP 包
           zip -r ${{ env.PLUGIN_NAME }}-$TAG_NAME.zip ${{ env.PLUGIN_NAME }}
 
-          # 5. 提取最新版本的 changelog 块
-          cat CHANGELOG.md | tr -d '\r' | sed -n '/^## \[/,/^## \[/p' | sed '$d' > latest_changelog.md
+          # 5. 提取与当前 tag 完全匹配的 changelog 块
+          awk -v heading="## [$TAG_NAME]" '
+            /^## \[/ {
+              if (in_section) exit
+              if (index($0, heading) == 1 && (length($0) == length(heading) || substr($0, length(heading) + 1, 1) == " ")) {
+                in_section = 1
+                found = 1
+              }
+            }
+            in_section { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > latest_changelog.md || {
+            echo "No changelog section found for tag $TAG_NAME" >&2
+            exit 1
+          }
 
       - name: Create GitHub Release
         if: steps.latest_tag.outputs.should_release == 'true'
