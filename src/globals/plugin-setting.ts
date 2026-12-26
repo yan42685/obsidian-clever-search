@@ -70,7 +70,7 @@ export const DEFAULT_OUTER_SETTING: OuterSetting = {
 		excludedPaths: [],
 	},
 	searchHistory: {
-		enabled: true,
+		enabled: false,
 		maxItems: 5000,
 		showSuggestions: true,
 		enableGhostCompletion: true,
