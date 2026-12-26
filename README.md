@@ -33,7 +33,6 @@ Version 0.3 brings a full search capability upgrade across the lexical engine, h
 
 - [x] Hybrid search in the vault (lexical + vector, with fallback)
 - [x] Semantic search in the vault (Windows only)
-- [x] Fuzzy search in the vault
 - [x] Fuzzy search inside current note
 - [x] Realtime highlighting and precise jump to the target location
 - [x] Toggle privacy mode (Edit mode only)
