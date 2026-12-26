@@ -50,8 +50,29 @@ describe("SearchHistoryService", () => {
 		};
 	}
 
+	test("disables search history completion for new users by default", () => {
+		const { setting } = createServiceHarness();
+
+		expect(setting.searchHistory.enabled).toBe(false);
+	});
+
+	test.each([true, false])(
+		"preserves an explicitly saved search history setting of %s when merged",
+		(enabled) => {
+			const { DEFAULT_OUTER_SETTING } = require("src/globals/plugin-setting");
+			const { MyLib } = require("src/utils/my-lib");
+			const defaults = JSON.parse(JSON.stringify(DEFAULT_OUTER_SETTING));
+			const savedSettings = { searchHistory: { enabled } };
+
+			const merged = MyLib.mergeDeep(defaults, savedSettings);
+
+			expect(merged.searchHistory.enabled).toBe(enabled);
+		},
+	);
+
 	test("deduplicates normalized history queries and aggregates counts", async () => {
 		const { service, setting, plugin } = createServiceHarness();
+		setting.searchHistory.enabled = true;
 		const nowSpy = jest.spyOn(Date, "now");
 
 		nowSpy.mockReturnValueOnce(1000);
@@ -79,7 +100,8 @@ describe("SearchHistoryService", () => {
 	});
 
 	test("orders history by latest confirmed interaction before older matches", async () => {
-		const { service } = createServiceHarness();
+		const { service, setting } = createServiceHarness();
+		setting.searchHistory.enabled = true;
 		const nowSpy = jest.spyOn(Date, "now");
 
 		nowSpy.mockReturnValueOnce(1000);
@@ -129,6 +151,7 @@ describe("SearchHistoryService", () => {
 
 	test("does not record or expose QuickSwitch history when QuickSwitch history is disabled", async () => {
 		const { service, setting, plugin } = createServiceHarness();
+		setting.searchHistory.enabled = false;
 		setting.quickSwitchHistory.enabled = false;
 
 		await service.recordNavigationSelection("alpha", {
